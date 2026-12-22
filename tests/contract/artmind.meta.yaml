@@ -6,18 +6,18 @@ tables:
       Weight (kg):
         description: What it weighs
         synonyms:
-        - mass
-        - '42'
+          - mass
+          - '42'
       'No':
         synonyms:
-        - tag number
+          - tag number
       Lent:
         values:
           'Yes':
             label: 'Yes'
             synonyms:
-            - out
+              - out
           Lost:
             label: Lost
             synonyms:
-            - gone
+              - gone
