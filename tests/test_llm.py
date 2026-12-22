@@ -153,3 +153,29 @@ def test_classify_sheet_rejects_an_unusable_verdict(monkeypatch):
     assert translator.classify_sheet("Notes", "sample") is None
 
 # Made with Bob
+
+
+@pytest.mark.parametrize("dialect, named, absent", [
+    ("duckdb", "DuckDB", ["SQLite", "sqlite_master", "date('now'"]),
+    ("sqlite", "SQLite", ["DuckDB", "CURRENT_DATE"]),
+])
+def test_the_prompt_asks_for_the_sql_of_the_database_in_use(dialect, named, absent):
+    prompt = LLMQueryTranslator(dialect=dialect)._build_system_prompt("schema")
+
+    assert f"valid {named} queries" in prompt
+    assert f"ONLY valid {named} syntax" in prompt
+    for text in absent:
+        assert text not in prompt
+
+
+def test_the_duckdb_prompt_examples_run_in_duckdb():
+    import re
+
+    duckdb = pytest.importorskip("duckdb")
+    prompt = LLMQueryTranslator(dialect="duckdb")._build_system_prompt("schema")
+    con = duckdb.connect()
+    con.execute("CREATE TABLE users (created_at TIMESTAMP); CREATE TABLE products (price DOUBLE)")
+    queries = re.findall(r'"sql": "(SELECT .*)",', prompt)
+    assert len(queries) == 3
+    for sql in queries:
+        con.execute(sql)

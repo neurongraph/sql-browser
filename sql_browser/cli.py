@@ -80,7 +80,7 @@ class SQLBrowserSession:
             self.db_path = str(self.source_path)
 
         self.db_inspector = DatabaseInspector(self.db_path)
-        self.llm = LLMQueryTranslator(model=model)
+        self.llm = LLMQueryTranslator(model=model, dialect=self.db_inspector.dialect)
         self.executor: Optional[QueryExecutor] = None
         self.conversation_history = []
         self.profile_enabled = profile
@@ -1095,7 +1095,7 @@ def query_command(
             question, meta.examples if meta else []
         )
 
-        llm = LLMQueryTranslator(model=model or DEFAULT_MODEL)
+        llm = LLMQueryTranslator(model=model or DEFAULT_MODEL, dialect=dialect)
         all_warnings = list(warnings)
         corrections: List[str] = []
 

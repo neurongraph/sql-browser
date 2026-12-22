@@ -78,13 +78,29 @@ def list_models() -> list[str]:
 class LLMQueryTranslator:
     """Translates natural language queries to SQL using Ollama."""
 
-    def __init__(self, model: str = DEFAULT_MODEL):
+    #: What differs per database in the prompt: its name, how to list tables, "a month ago".
+    _DIALECTS = {
+        "sqlite": (
+            "SQLite",
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "date('now', '-1 month')",
+        ),
+        "duckdb": (
+            "DuckDB",
+            "SELECT table_name FROM information_schema.tables ORDER BY table_name",
+            "CURRENT_DATE - INTERVAL 1 MONTH",
+        ),
+    }
+
+    def __init__(self, model: str = DEFAULT_MODEL, dialect: str = "sqlite"):
         """Initialize the LLM translator.
         
         Args:
             model: Name of the Ollama model to use
+            dialect: SQL dialect of the open database ("sqlite" or "duckdb")
         """
         self.model = model
+        self.dialect = dialect
         self._verify_ollama()
 
     def _verify_ollama(self) -> None:
@@ -308,12 +324,13 @@ class LLMQueryTranslator:
         Returns:
             Formatted system prompt
         """
-        return f"""You are an expert SQL query generator. Your task is to convert natural language questions into valid SQLite queries.
+        database, list_tables, month_ago = self._DIALECTS.get(self.dialect, self._DIALECTS["sqlite"])
+        return f"""You are an expert SQL query generator. Your task is to convert natural language questions into valid {database} queries.
 
 {schema_info}
 
 IMPORTANT RULES:
-1. Generate ONLY valid SQLite syntax
+1. Generate ONLY valid {database} syntax
 2. Use proper table and column names from the schema above
 3. Always respond in JSON format with these fields:
    - "sql": the SQL query (required)
@@ -340,14 +357,14 @@ EXAMPLE RESPONSES:
 
 User: "Show me all tables"
 {{
-  "sql": "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+  "sql": "{list_tables}",
   "explanation": "Lists all user tables in the database, excluding system tables",
   "confidence": "high"
 }}
 
 User: "Find users created in the last month"
 {{
-  "sql": "SELECT * FROM users WHERE created_at >= date('now', '-1 month') ORDER BY created_at DESC",
+  "sql": "SELECT * FROM users WHERE created_at >= {month_ago} ORDER BY created_at DESC",
   "explanation": "Retrieves all users created within the last 30 days, sorted by creation date",
   "confidence": "high"
 }}

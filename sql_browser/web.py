@@ -298,6 +298,7 @@ class BrowserSession:
             self._release_database()
 
             self.inspector = inspector
+            self.llm.dialect = inspector.dialect
             self.source_path = path
             self._temp_db_path = temp_db_path
             self.schema_info = schema_info

@@ -167,3 +167,16 @@ def test_cli_metadata_regenerate(duckdb_db: Path, tmp_path: Path, monkeypatch):
 
 
 # Made with Bob
+
+
+def test_cli_query_tells_the_model_which_database_it_writes_for(duckdb_db: Path, monkeypatch):
+    seen = []
+
+    def fake_translate(self, *args, **kwargs):
+        seen.append(self.dialect)
+        return {"sql": "SELECT 1", "explanation": "", "confidence": "high"}
+
+    monkeypatch.setattr("sql_browser.llm.LLMQueryTranslator.translate_to_sql", fake_translate)
+    runner.invoke(app, ["query", "anything", str(duckdb_db), "--json"])
+
+    assert seen == ["duckdb"]
