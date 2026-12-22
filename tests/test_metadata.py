@@ -923,9 +923,6 @@ def test_a_code_differing_by_case_space_or_number_form_uses_the_real_one(inspect
     assert set(reconciled.column("orders", "total_cents").values) == {"1000"}
     assert len(reconciled.notes) == 3 and not any("not in the data yet" in n for n in reconciled.notes)
 
-    llm = StubLLM({"orders": {"columns": {"status": {"values": {"p": {"label": "Pending"}}}}}})
-    raw, warnings = md.regenerate_structured(md.Prose(tables={"orders": "x"}), llm, inspector)
-    assert "p" in raw.column("orders", "status").values and warnings == []
 
 
 def test_regenerate_keeps_hand_typed_labels_and_explicit_choices(inspector):
@@ -991,3 +988,141 @@ def test_small_load_rules(tmp_path):
     assert values["2"].label == "2024" and values["EU"].in_data is True
     assert [p.split(":")[0] for p in problems] == ["relationships.0", "relationships.2"]
     assert set(metadata.tables) == {"orders", "customers"}
+
+
+# --------------------------------------------------------------------------- #
+# Second review: write only what reads back the same
+# --------------------------------------------------------------------------- #
+
+CONTRACT = __import__("pathlib").Path(__file__).parent / "contract" / "artmind.meta.yaml"
+
+
+def _tools_db(tmp_path):
+    import sqlite3
+    from sql_browser.database import DatabaseInspector
+    from sql_browser.profiler import profile_database
+
+    path = tmp_path / "t.db"
+    con = sqlite3.connect(str(path))
+    con.executescript('CREATE TABLE lab__tools ("No" TEXT, "Weight (kg)" REAL, Lent TEXT);'
+                      "INSERT INTO lab__tools VALUES ('P-7', 1.5, 'Yes'), ('P-8', 2.5, 'No'), ('P-9', 3, 'on'), ('P-1', 4, '12:30');")
+    con.commit()
+    con.close()
+    insp = DatabaseInspector(str(path))
+    insp.connect()
+    insp.profile = profile_database(insp)
+    return insp
+
+
+def test_saving_twice_writes_names_the_loader_reads_back_the_same(tmp_path):
+    insp = _tools_db(tmp_path)
+    sidecar = tmp_path / "t.meta.yaml"
+    text = CONTRACT.read_text().replace("            - gone\n", "            - gone\n          'on':\n            label: 'On'\n"
+                                        "          '12:30':\n            label: Noon\n")
+    sidecar.write_text(text + "prose:\n  tables:\n    lab__tools: |\n      tools\n")
+    llm = StubLLM({"lab__tools": {"description": "One row per tool"}})
+    prose = md.load_prose(sidecar)
+
+    def save():
+        existing = md.load(sidecar)
+        raw, _ = md.regenerate_structured(prose, llm, insp, existing=existing)
+        md.write_document(sidecar, prose, raw, source_name="t", model="m")
+        return md.load(sidecar).model_dump(by_alias=True)
+
+    first, second = save(), save()
+    assert first == second
+    values = first["tables"]["lab__tools"]["columns"]["Lent"]["values"]
+    assert set(values) == {"Yes", "Lost", "on", "12:30"}
+    assert "No" in first["tables"]["lab__tools"]["columns"]
+
+
+def test_a_file_the_round_trip_parser_refuses_is_not_rewritten(tmp_path):
+    sidecar = tmp_path / "x.meta.yaml"
+    text = "tables:\n  a: {description: one}\n  a: {description: two}\nprose:\n  tables:\n    a: x\n"
+    sidecar.write_text(text)
+    problems = []
+    md.load(sidecar, problems)
+
+    assert any("'a'" in p and "twice" in p for p in problems)
+    with pytest.raises(md.MetadataError):
+        md.load(sidecar)
+    with pytest.raises(md.MetadataError):
+        md.write_document(sidecar, md.load_prose(sidecar), md.Metadata(), source_name="x")
+    assert sidecar.read_text() == text
+
+
+def test_a_reply_keeps_the_relationships_and_examples_it_does_not_mention(inspector):
+    existing = md.Metadata.model_validate({
+        "relationships": [{"from": "orders.customer_id", "to": "customers.id", "note": "typed"}],
+        "examples": [{"question": "How many", "sql": "SELECT COUNT(*) FROM orders"}]})
+    llm = StubLLM({"relationships": {"relationships": []}, "examples": {"examples": []}})
+    raw, _ = md.regenerate_structured(md.Prose(relationships="x", examples="y"), llm, inspector, existing=existing)
+    assert len(raw.relationships) == 1 and len(raw.examples) == 1
+
+    llm = StubLLM({
+        "relationships": {"relationships": [{"from": "orders.customer_id", "to": "customers.id", "note": "model"},
+                                            {"from": "customers.id", "to": "orders.customer_id"}]},
+        "examples": {"examples": [{"question": "how many ", "sql": "SELECT 1"}, {"question": "other", "sql": "SELECT 2"}]}})
+    raw, _ = md.regenerate_structured(md.Prose(relationships="x", examples="y"), llm, inspector, existing=existing)
+    assert sorted(r.note or "" for r in raw.relationships) == ["", "model"]
+    assert sorted(e.sql for e in raw.examples) == ["SELECT 1", "SELECT 2"]
+
+
+def test_an_unknown_key_is_a_note_and_survives_a_rewrite(tmp_path, inspector):
+    sidecar = tmp_path / "x.meta.yaml"
+    sidecar.write_text(
+        "tables:\n  orders:\n    synonym: [sales]\n    columns:\n      status:\n        owner: me\n"
+        "        values:\n          P: {label: Pending, colour: red}\n"
+        "prose:\n  tables:\n    orders: |\n      orders\n")
+    problems = []
+    loaded = md.load(sidecar, problems)
+    reconciled, warnings = md.reconcile(loaded, inspector)
+
+    assert problems == [] and warnings == []
+    assert sorted(n.split(":")[0] for n in reconciled.notes) == [
+        "tables.orders", "tables.orders.columns.status", "tables.orders.columns.status.values.P"]
+    assert any("'synonym'" in n for n in reconciled.notes)
+
+    raw, _ = md.regenerate_structured(md.Prose(tables={"orders": "orders"}), StubLLM({"orders": {"description": "d"}}),
+                                      inspector, existing=loaded)
+    md.write_document(sidecar, md.Prose(tables={"orders": "orders"}), raw, source_name="x")
+    written = sidecar.read_text()
+    assert "synonym:" in written and "owner: me" in written and "colour: red" in written
+
+
+def test_conventions_names_are_cleaned_too(tmp_path):
+    path = write(tmp_path / "x.meta.yaml", "database:\n  conventions:\n    No: x\n    dates: iso\n")
+    problems = []
+    metadata = md.load(path, problems)
+
+    assert metadata.database.conventions == {"dates": "iso"} and len(problems) == 1
+
+
+def test_number_forms_match_only_in_a_numeric_column(tmp_path):
+    import sqlite3
+    from sql_browser.database import DatabaseInspector
+
+    path = tmp_path / "n.db"
+    con = sqlite3.connect(str(path))
+    con.executescript("CREATE TABLE t (code TEXT, n INTEGER); INSERT INTO t VALUES ('1', 1), ('2', 2);")
+    con.commit()
+    con.close()
+    insp = DatabaseInspector(str(path))
+    insp.connect()
+    reconciled, _ = md.reconcile(md.Metadata.model_validate({"tables": {"t": {"columns": {
+        "code": {"values": {"01": "one"}}, "n": {"values": {"01": "one"}}}}}}), insp)
+
+    assert {c: v.in_data for c, v in reconciled.column("t", "code").values.items()} == {"01": False}
+    assert {c: v.in_data for c, v in reconciled.column("t", "n").values.items()} == {"1": True}
+
+
+def test_a_reply_code_is_mapped_to_the_real_or_documented_one_before_merging(inspector):
+    existing = md.Metadata.model_validate({"tables": {"orders": {"columns": {"status": {"values": {
+        "Later": {"label": "Typed", "synonyms": ["soon"]}}}}}}})
+    llm = StubLLM({"orders": {"columns": {"status": {"values": {
+        "p": {"label": "Pending"}, "later": {"label": "Not yet"}}}}}})
+    raw, warnings = md.regenerate_structured(md.Prose(tables={"orders": "x"}), llm, inspector, existing=existing)
+
+    values = raw.column("orders", "status").values
+    assert set(values) == {"P", "Later"} and values["P"].label == "Pending"
+    assert values["Later"].synonyms == ["soon"] and warnings == []

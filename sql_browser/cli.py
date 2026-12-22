@@ -703,6 +703,14 @@ def _regenerate_metadata(
         )
         raise typer.Exit(1)
 
+    load_problems: List[str] = []
+    try:
+        existing = load(sidecar, load_problems)
+    except MetadataError as e:
+        # Writing now would replace what was typed by hand with nothing.
+        typer.echo(f"Error: {e}\nNothing was changed.", err=True)
+        raise typer.Exit(1)
+
     prose = load_prose(sidecar)
     if prose.is_empty:
         typer.echo(
@@ -710,14 +718,6 @@ def _regenerate_metadata(
             "Add prose (in the file or the web editor) first.",
             err=True,
         )
-        raise typer.Exit(1)
-
-    load_problems: List[str] = []
-    try:
-        existing = load(sidecar, load_problems)
-    except MetadataError as e:
-        # Writing now would replace what was typed by hand with nothing.
-        typer.echo(f"Error: {e}\nNothing was changed.", err=True)
         raise typer.Exit(1)
 
     inspector = create_inspector(source)
@@ -736,9 +736,13 @@ def _regenerate_metadata(
         )
         reconciled, recon_warnings = reconcile(raw, inspector)
 
-        write_document(
-            sidecar, prose, raw, source_name=source.name, model=model
-        )
+        try:
+            write_document(
+                sidecar, prose, raw, source_name=source.name, model=model
+            )
+        except MetadataError as e:
+            typer.echo(f"Error: {e}\nNothing was changed.", err=True)
+            raise typer.Exit(1)
     finally:
         inspector.disconnect()
 

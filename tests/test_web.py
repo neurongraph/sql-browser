@@ -256,8 +256,6 @@ def test_get_metadata_survives_a_bad_entry(db_path, monkeypatch):
 
 
 def test_save_keeps_hand_typed_detail_and_refuses_an_unloadable_file(db_path, monkeypatch):
-    from sql_browser.metadata import MetadataError
-
     monkeypatch.setattr(LLMQueryTranslator, "parse_prose_to_metadata",
                         lambda self, section, text, hint, table=None: {"description": "orders"})
     sidecar = db_path.with_name("shop.meta.yaml")
@@ -269,11 +267,7 @@ def test_save_keeps_hand_typed_detail_and_refuses_an_unloadable_file(db_path, mo
     assert saved["ok"] is True and "unit: cents" in sidecar.read_text()
     assert any("pii" in w for w in saved["warnings"])
 
-    before = sidecar.read_text()
-
-    def broken(path, problems=None):
-        raise MetadataError("could not read: boom")
-
-    monkeypatch.setattr("sql_browser.web.load", broken)
+    before = "version: 1\ntables: [unclosed\n"
+    sidecar.write_text(before)
     refused = client.post("/api/metadata", json=body).json()
-    assert "boom" in refused["error"] and sidecar.read_text() == before
+    assert "could not read" in refused["error"] and sidecar.read_text() == before
