@@ -241,3 +241,19 @@ def test_validate_json_is_one_object_for_an_unreadable_database(tmp_path):
     meta.write_text("version: 1\n")
     result, out = _validate_json(db, "--metadata", meta)
     assert result.exit_code == 1 and out["errors"]
+
+
+def test_validate_reads_bare_no_yes_and_numbers_as_written(tmp_path):
+    import duckdb
+
+    db = tmp_path / "s.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE lab__tools AS SELECT * FROM (VALUES ('P-7', 'Yes', '007'), ('P-8', 'No', '12:30'))"
+                    ' t("No", "Lent", "Code")')
+    meta = tmp_path / "m.yaml"
+    meta.write_text("tables:\n  lab__tools:\n    columns:\n      No:\n        synonyms: [no, 42]\n"
+                    "      Lent:\n        values:\n          Yes: Out\n          No: Back\n"
+                    "      Code:\n        values:\n          007: James\n          12:30: Noon\n")
+    result = runner.invoke(app, ["metadata", "validate", str(db), "--metadata", str(meta), "--json"])
+    out = json.loads(result.stdout)
+    assert result.exit_code == 0 and out["errors"] == [] and out["notes"] == []

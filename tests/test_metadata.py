@@ -874,21 +874,21 @@ def test_write_document_leaves_a_prose_less_section_untouched(inspector, tmp_pat
 # Review fixes: name only the bad entry, never write over what was typed
 # --------------------------------------------------------------------------- #
 
-def test_unquoted_yaml_keywords_as_names_lose_only_their_entry(tmp_path):
+def test_names_and_words_are_read_as_written_also_no_007_and_12_30(tmp_path):
     path = write(tmp_path / "x.meta.yaml", (
-        "tables:\n  orders:\n    columns:\n      status:\n        values:\n"
-        "          P: Pending\n          No: Never\n          2024-01-05: dated\n          ~: nothing\n"
-        "      Off: {description: x}\n      total_cents: {unit: cents}\n"
-        "  No: {description: y}\n  2024-01-01: {description: d}\n"))
+        "tables:\n  orders:\n    columns:\n      No:\n        pii: true\n        synonyms: [no, 42, 007]\n"
+        "        values:\n          Yes: Active\n          007: {label: 12:30}\n          12:30: {label: 2024}\n"
+        "          ~: nothing\n      2024: {description: year}\n  Off: {description: y}\n"))
     problems = []
     metadata = md.load(path, problems)
 
-    assert set(metadata.tables) == {"orders"}
-    assert set(metadata.table("orders").columns) == {"status", "total_cents"}
-    assert set(metadata.column("orders", "status").values) == {"P"}
-    assert len(problems) == 6 and all("quotes" in p for p in problems)
-    with pytest.raises(md.MetadataError):
-        md.load(path)
+    assert problems == [] and set(metadata.tables) == {"orders", "Off"}
+    columns = metadata.table("orders").columns
+    assert set(columns) == {"No", "2024"} and columns["No"].pii is True
+    assert columns["No"].synonyms == ["no", "42", "007"]
+    assert {c: v.label for c, v in columns["No"].values.items()} == {
+        "Yes": "Active", "007": "12:30", "12:30": "2024", "~": "nothing"}
+    assert md.load(path).table("Off").description == "y"  # strict mode agrees
 
 
 def test_a_failed_model_call_keeps_relationships_and_examples(inspector):
@@ -1090,12 +1090,12 @@ def test_an_unknown_key_is_a_note_and_survives_a_rewrite(tmp_path, inspector):
     assert "synonym:" in written and "owner: me" in written and "colour: red" in written
 
 
-def test_conventions_names_are_cleaned_too(tmp_path):
+def test_conventions_names_are_read_as_written(tmp_path):
     path = write(tmp_path / "x.meta.yaml", "database:\n  conventions:\n    No: x\n    dates: iso\n")
     problems = []
     metadata = md.load(path, problems)
 
-    assert metadata.database.conventions == {"dates": "iso"} and len(problems) == 1
+    assert metadata.database.conventions == {"No": "x", "dates": "iso"} and problems == []
 
 
 def test_number_forms_match_only_in_a_numeric_column(tmp_path):
@@ -1160,3 +1160,25 @@ def test_a_matching_reply_entry_keeps_the_typed_note_cardinality_and_database_de
 def test_prose_line_ends_are_normalised():
     prose = md.Prose.model_validate({"database": "a\r\nb\r\n", "tables": {"orders": "x\r\ny"}})
     assert prose.database == "a\nb" and prose.tables == {"orders": "x\ny"}
+
+
+def test_saving_a_file_with_bare_names_keeps_them_and_writes_them_once(tmp_path):
+    insp = _tools_db(tmp_path)
+    sidecar = tmp_path / "t.meta.yaml"
+    sidecar.write_text(
+        "tables:\n  lab__tools:\n    columns:\n      No:\n        synonyms: [tag number]\n"
+        "      Lent:\n        values:\n          Yes: {label: Out, synonyms: [out]}\n          on: On\n"
+        "prose:\n  tables:\n    lab__tools: |\n      tools\n")
+    llm = StubLLM({"lab__tools": {"description": "d"}})
+    prose = md.load_prose(sidecar)
+    for _ in range(2):
+        raw, _w = md.regenerate_structured(prose, llm, insp, existing=md.load(sidecar))
+        md.write_document(sidecar, prose, raw, source_name="t")
+        problems = []
+        loaded = md.load(sidecar, problems)
+        assert problems == []
+        assert loaded.column("lab__tools", "No").synonyms == ["tag number"]
+        assert set(loaded.column("lab__tools", "Lent").values) == {"Yes", "on"}
+        assert loaded.column("lab__tools", "Lent").values["Yes"].synonyms == ["out"]
+    import yaml
+    assert list(yaml.safe_load(sidecar.read_text())["tables"]["lab__tools"]["columns"]) == ["No", "Lent"]

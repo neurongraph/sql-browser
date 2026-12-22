@@ -496,6 +496,11 @@ def load(path: Path, problems: Optional[List[str]] = None) -> Metadata:
             problems.append(f"{where}: {error['msg']} - ignored")
 
 
+_STR_TAG = "tag:yaml.org,2002:str"
+_NULL_TAG = "tag:yaml.org,2002:null"
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """PyYAML's loader, noting a key written twice in one mapping (PyYAML keeps the last)."""
 
@@ -503,11 +508,29 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         super().__init__(stream)
         self.duplicates: List[str] = []
 
+    @staticmethod
+    def _as_text(node: Any, keep_null: bool = True) -> None:
+        """Read a plain scalar as the text written (``No``, ``007``, ``12:30``), not as a YAML 1.1 value."""
+        if isinstance(node, yaml.ScalarNode) and not (keep_null and node.tag == _NULL_TAG):
+            node.tag = _STR_TAG
+
     def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
         seen = set()
-        for key_node, _ in getattr(node, "value", []):
-            if key_node.tag == "tag:yaml.org,2002:merge":
+        for key_node, value_node in getattr(node, "value", []):
+            if key_node.tag == _MERGE_TAG:
                 continue
+            # Names are text. So are the words people write: synonyms, labels, a code's shorthand label.
+            if isinstance(key_node, yaml.ScalarNode):
+                self._as_text(key_node, keep_null=False)  # a name is text, even ``~``
+                word = key_node.value
+                if word == "synonyms" and isinstance(value_node, yaml.SequenceNode):
+                    for item in value_node.value:
+                        self._as_text(item)
+                elif word == "label":
+                    self._as_text(value_node)
+                elif word == "values" and isinstance(value_node, yaml.MappingNode):
+                    for _code, meaning in value_node.value:
+                        self._as_text(meaning)
             try:
                 key = self.construct_object(key_node, deep=True)
                 if key in seen and str(key) not in self.duplicates:
