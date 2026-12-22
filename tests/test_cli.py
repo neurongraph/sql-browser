@@ -132,8 +132,9 @@ def test_regenerate_metadata_rebuilds_structured_from_prose(db_path, monkeypatch
     # label lands on disk, and provenance ties it back to the prose.
     assert "from_prose_digest:" in on_disk
     assert "Pending" in on_disk
-    # The reconcile report tells the user the invented code was dropped.
-    assert "1 dropped" in result.output
+    # The invented code is in neither the data nor the prose, so it is reported and not written.
+    assert "made up the value(s) 'Z'" in result.output
+    assert "Nope" not in on_disk
 
 
 def test_regenerate_metadata_refuses_without_a_sidecar(db_path):

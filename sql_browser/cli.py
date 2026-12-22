@@ -1,5 +1,6 @@
 """Command-line interface for SQL Browser."""
 
+import json
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -1063,7 +1064,6 @@ def query_command(
     except Exception as e:
         logger.error(f"Failed to connect to database: {e}")
         if json_output:
-            import json
             print(json.dumps({
                 "question": question,
                 "sql": "",
@@ -1109,8 +1109,7 @@ def query_command(
         except Exception as e:
             logger.error(f"LLM translation error: {e}")
             if json_output:
-                import json
-                print(json.dumps({
+                    print(json.dumps({
                     "question": question,
                     "sql": "",
                     "rows": [],
@@ -1129,8 +1128,7 @@ def query_command(
             msg = "Generated query is not read-only. Only SELECT queries are allowed."
             logger.warning(msg)
             if json_output:
-                import json
-                print(json.dumps({
+                    print(json.dumps({
                     "question": question,
                     "sql": sql,
                     "rows": [],
@@ -1197,7 +1195,6 @@ def query_command(
 
                 if not repaired_ok:
                     if json_output:
-                        import json
                         print(json.dumps({
                             "question": question,
                             "sql": sql,
@@ -1212,7 +1209,6 @@ def query_command(
                     raise typer.Exit(1)
 
         if json_output:
-            import json
             payload = {
                 "question": question,
                 "sql": sql,
@@ -1305,6 +1301,11 @@ def metadata_validate_command(
         dir_okay=False,
         readable=True,
     ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Print {version, tables, errors, notes} as JSON; exits 1 when there are errors",
+    ),
 ) -> None:
     """Reconcile metadata against live schema and report warnings."""
     target_meta = metadata or discover(database)
@@ -1326,10 +1327,26 @@ def metadata_validate_command(
     try:
         inspector.connect()
         inspector.profile = profile_database(inspector)
-        loaded = load(target_meta)
+        problems: List[str] = []
+        try:
+            loaded = load(target_meta, problems)
+        except MetadataError as e:
+            loaded = Metadata()
+            problems.append(str(e))
         reconciled_meta, warnings = reconcile(loaded, inspector)
+        warnings = problems + warnings
     finally:
         inspector.disconnect()
+
+    if json_output:
+        from . import __version__
+        print(json.dumps({
+            "version": __version__,
+            "tables": sorted(reconciled_meta.tables),
+            "errors": warnings,
+            "notes": reconciled_meta.notes,
+        }, indent=2))
+        raise typer.Exit(1 if warnings else 0)
 
     typer.echo(f"Validating {target_meta.name} against {database.name}...")
     typer.echo(f"Loaded {len(reconciled_meta.tables)} table(s), {len(reconciled_meta.relationships)} relationship(s).")
@@ -1339,6 +1356,8 @@ def metadata_validate_command(
             typer.echo(f"  - {w}", err=True)
     else:
         typer.echo("Metadata is valid. 0 warnings.")
+    for note in reconciled_meta.notes:
+        typer.echo(f"  note: {note}")
 
 
 @metadata_app.command(name="regenerate")

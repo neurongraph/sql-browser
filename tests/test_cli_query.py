@@ -180,3 +180,38 @@ def test_cli_query_tells_the_model_which_database_it_writes_for(duckdb_db: Path,
     runner.invoke(app, ["query", "anything", str(duckdb_db), "--json"])
 
     assert seen == ["duckdb"]
+
+
+def test_validate_json_separates_errors_from_notes(duckdb_db, tmp_path):
+    """What a program that writes metadata files reads back."""
+    import duckdb
+
+    con = duckdb.connect(str(duckdb_db), read_only=True)
+    table = con.execute("SHOW TABLES").fetchone()[0]
+    column = next(r[0] for r in con.execute(f'DESCRIBE "{table}"').fetchall() if r[1] == "VARCHAR")
+    con.close()
+    meta = tmp_path / "m.yaml"
+    meta.write_text(f"tables:\n  {table}:\n    columns:\n      {column}:\n        values: {{Later: Not yet}}\n")
+    result = runner.invoke(app, ["metadata", "validate", str(duckdb_db), "--metadata", str(meta), "--json"])
+    out = json.loads(result.stdout)
+    assert result.exit_code == 0 and out["errors"] == [] and out["tables"] == [table]
+    assert out["notes"] == [f"{table}.{column}: not in the data yet: 'Later'"] and out["version"]
+
+    meta.write_text(meta.read_text() + "        pii: maybe\n  ghosts: {description: x}\n")
+    result = runner.invoke(app, ["metadata", "validate", str(duckdb_db), "--metadata", str(meta), "--json"])
+    assert result.exit_code == 1 and len(json.loads(result.stdout)["errors"]) == 2
+
+
+def test_the_file_artmind_writes_is_read_whole(tmp_path):
+    """The other half of artmind's test_sql_browser_contract.py; the sample is the same file in both."""
+    import duckdb
+
+    db = tmp_path / "s.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE lab__tools AS SELECT * FROM (VALUES ('P-7', 1.5, 'Yes'), ('P-8', 2.5, 'No'))"
+                    ' t("No", "Weight (kg)", "Lent")')
+    sample = Path(__file__).parent / "contract" / "artmind.meta.yaml"
+    result = runner.invoke(app, ["metadata", "validate", str(db), "--metadata", str(sample), "--json"])
+    out = json.loads(result.stdout)
+    assert result.exit_code == 0 and out["errors"] == []
+    assert out["notes"] == ["lab__tools.Lent: not in the data yet: 'Lost'"]

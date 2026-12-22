@@ -33,7 +33,7 @@ import sqlglot
 from sqlglot import exp
 
 from .database import DatabaseInspector
-from .metadata import resolve_label
+from .metadata import is_documented, resolve_label
 
 # Fallback regex for when sqlglot can't parse the query: simple column = 'value'
 _EQUALITY_PATTERN = re.compile(r"(\w+)\s*=\s*'([^']*)'")
@@ -213,7 +213,7 @@ def find_value_mismatches(
 
         value = literal.name
         candidates = _get_candidates(db_inspector, table, column, value)
-        if value in candidates:
+        if value in candidates or is_documented(db_inspector.metadata, table, column, value):
             continue
 
         # A curated label or synonym resolves to the stored code outright. This
@@ -344,7 +344,7 @@ def _legacy_find_value_mismatches(
             continue
 
         candidates = _get_candidates(db_inspector, table, column, value)
-        if value in candidates:
+        if value in candidates or is_documented(db_inspector.metadata, table, column, value):
             continue
 
         labelled = resolve_label(db_inspector.metadata, table, column, value)

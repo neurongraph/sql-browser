@@ -158,8 +158,8 @@ def test_reconcile_drops_unknown_column_but_keeps_the_table(inspector):
     assert any("nonexistent" in w for w in warnings)
 
 
-def test_reconcile_drops_values_absent_from_the_data(inspector):
-    """The data decides which codes exist; the file only names them."""
+def test_reconcile_marks_values_absent_from_the_data(inspector):
+    """A code the data doesn't hold yet is kept, marked and noted; it is not a warning."""
     metadata = md.Metadata.model_validate(
         {
             "tables": {
@@ -180,8 +180,9 @@ def test_reconcile_drops_values_absent_from_the_data(inspector):
     reconciled, warnings = md.reconcile(metadata, inspector)
 
     values = reconciled.column("orders", "status").values
-    assert set(values) == {"P"}
-    assert any("'Z'" in w for w in warnings)
+    assert {code: v.in_data for code, v in values.items()} == {"P": True, "Z": False}
+    assert reconciled.notes == ["orders.status: not in the data yet: 'Z'"]
+    assert not any("'Z'" in w for w in warnings)
 
 
 def test_reconcile_drops_relationship_with_unknown_endpoint(inspector):
@@ -723,27 +724,70 @@ class StubLLM:
         return self.responses.get(key, {})
 
 
-def test_regenerate_returns_raw_unreconciled_metadata(inspector):
-    """The LLM only proposes; regenerate must NOT drop an invented code itself."""
+def test_regenerate_keeps_a_value_from_the_prose_and_leaves_out_an_invented_one(inspector):
     llm = StubLLM(
         {
             "orders": {
                 "description": "orders",
                 "columns": {
-                    "status": {"values": {"P": {"label": "Pending"}, "ZZZ": {"label": "Bogus"}}}
+                    "status": {"values": {"P": {"label": "Pending"}, "Q": {"label": "Quoted"}, "ZZZ": {"label": "Bogus"}}}
                 },
             }
         }
     )
-    prose = md.Prose(tables={"orders": "status is a code"})
+    prose = md.Prose(tables={"orders": "status is a code; Q will mean quoted"})
 
     raw, warnings = md.regenerate_structured(prose, llm, inspector)
 
-    # RAW keeps the invented code; reconcile is the gate, applied separately.
-    assert "ZZZ" in raw.column("orders", "status").values
-    reconciled, recon_warnings = md.reconcile(raw, inspector)
-    assert "ZZZ" not in reconciled.column("orders", "status").values
-    assert any("'ZZZ'" in w for w in recon_warnings)
+    assert set(raw.column("orders", "status").values) == {"P", "Q"}
+    assert any("made up the value(s) 'ZZZ'" in w for w in warnings)
+
+
+def test_regenerate_keeps_what_was_typed_by_hand(inspector):
+    existing = md.Metadata.model_validate({"tables": {"orders": {"columns": {
+        "status": {"synonyms": ["state"], "values": {"P": {"label": "Old", "synonyms": ["waiting"]}, "S": {"label": "Shipped"}}},
+        "total_cents": {"unit": "cents", "description": "typed by hand"}}}}})
+    llm = StubLLM({"orders": {"description": "new", "columns": {
+        "status": {"synonyms": ["stage"], "values": {"P": {"label": "Pending"}}}}}})
+    raw, _ = md.regenerate_structured(md.Prose(tables={"orders": "P is pending"}), llm, inspector, existing=existing)
+
+    status = raw.column("orders", "status")
+    assert status.synonyms == ["stage", "state"]
+    assert (status.values["P"].label, status.values["P"].synonyms, status.values["S"].label) == ("Pending", ["waiting"], "Shipped")
+    assert raw.column("orders", "total_cents").unit == "cents" and raw.table("orders").description == "new"
+
+    raw, _ = md.regenerate_structured(md.Prose(tables={"orders": "x"}), StubLLM({}), inspector, existing=existing)
+    assert raw.column("orders", "total_cents").unit == "cents"  # nothing usable from the model loses nothing
+
+
+def test_one_bad_entry_is_named_and_the_rest_still_loads(tmp_path):
+    path = tmp_path / "x.meta.yaml"
+    path.write_text(
+        "tables:\n  orders:\n    description: Orders\n    columns:\n"
+        "      status:\n        synonyms: [state, 42, {a: b}]\n"
+        "        values: {1: {label: One}, 2: {synonyms: [two]}, 3: {label: [x]}}\n"
+        "      total: {pii: maybe, unit: INR}\n"
+        "relationships:\n  - {to: a.b}\n  - {from: a.b, to: c.d}\n")
+    problems = []
+    metadata = md.load(path, problems)
+
+    status = metadata.column("orders", "status")
+    assert status.synonyms == ["state", "42"]
+    assert {c: v.label for c, v in status.values.items()} == {"1": "One", "2": "2"}
+    assert metadata.column("orders", "total").unit == "INR" and len(metadata.relationships) == 1
+    assert [p.split(":")[0] for p in problems] == [
+        "tables.orders.columns.status.synonyms.2", "tables.orders.columns.status.values.3.label",
+        "tables.orders.columns.total.pii", "relationships.0"]
+    with pytest.raises(md.MetadataError):
+        md.load(path)
+
+
+def test_a_filter_on_a_documented_value_is_left_alone(inspector):
+    attached = md.Metadata.model_validate({"tables": {"orders": {"columns": {"status": {"values": {"Z": {"label": "Archived"}}}}}}})
+    inspector.metadata, _ = md.reconcile(attached, inspector)
+    sql = "SELECT * FROM orders WHERE status = 'Z'"
+    assert find_value_mismatches(sql, inspector) == (sql, [])
+    assert "'Z'" in find_value_mismatches("SELECT * FROM orders WHERE status = 'archived'", inspector)[0]
 
 
 def test_regenerate_empty_response_warns_and_leaves_the_stanza_empty(inspector):

@@ -281,8 +281,8 @@ def _format_labelled_values(
 ) -> str:
     """Format an enum's values with their curated meanings attached.
 
-    The codes come from the data (the profile), never from the metadata file, so
-    a documented-but-absent code can't appear here. Codes without a label are
+    The codes come from the data (the profile); a documented code the data doesn't
+    hold is listed after them as "not in the data yet". Codes without a label are
     still listed - a partially documented column is the normal case while
     someone is still filling the file in.
     """
@@ -291,26 +291,26 @@ def _format_labelled_values(
     else:
         # No profile to go on (column wasn't enum-profiled): fall back to the
         # documented codes, which reconciliation has already verified exist.
-        codes = list(column_meta.values.keys())
+        codes = [code for code, meaning in column_meta.values.items() if meaning.in_data]
+    absent = [code for code, meaning in column_meta.values.items() if not meaning.in_data]
 
-    if not codes:
+    if not codes and not absent:
         return ""
 
-    shown = codes[:MAX_LABELLED_VALUES_IN_SCHEMA]
-    parts = []
-    for code in shown:
+    def render(code: str) -> str:
         meaning = column_meta.values.get(code)
         if meaning is None:
-            parts.append(repr(code))
-            continue
-        rendered = f"{code!r}={meaning.label}"
-        if meaning.synonyms:
-            rendered += f" [aka {', '.join(meaning.synonyms)}]"
-        parts.append(rendered)
+            return repr(code)
+        aka = f" [aka {', '.join(meaning.synonyms)}]" if meaning.synonyms else ""
+        return f"{code!r}={meaning.label}{aka}"
 
-    formatted = ", ".join(parts)
+    shown = codes[:MAX_LABELLED_VALUES_IN_SCHEMA]
+    formatted = ", ".join(render(code) for code in shown)
     if len(codes) > len(shown):
         formatted += f", ... ({len(codes) - len(shown)} more)"
+    if absent:
+        formatted += ("; " if formatted else "") + "not in the data yet: "
+        formatted += ", ".join(render(code) for code in absent[:MAX_LABELLED_VALUES_IN_SCHEMA])
     return f" (values: {formatted})"
 
 

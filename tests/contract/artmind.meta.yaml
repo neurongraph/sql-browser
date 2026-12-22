@@ -1,0 +1,23 @@
+version: 1
+tables:
+  lab__tools:
+    description: One row per tool
+    columns:
+      Weight (kg):
+        description: What it weighs
+        synonyms:
+        - mass
+        - '42'
+      'No':
+        synonyms:
+        - tag number
+      Lent:
+        values:
+          'Yes':
+            label: 'Yes'
+            synonyms:
+            - out
+          Lost:
+            label: Lost
+            synonyms:
+            - gone

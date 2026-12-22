@@ -14,8 +14,8 @@ the design:
 
 **Metadata is additive, never authoritative.** Types, keys and the set of values
 a column contains always come from the database. A `values:` block only attaches
-labels and synonyms to codes that already exist. Anything in the file that
-doesn't exist in the database is dropped and reported as a warning. The result
+labels and synonyms to codes; one the data doesn't hold is shown to the model as "not in
+the data yet". A table or column that doesn't exist is dropped and reported as a warning. The result
 is a guarantee worth having: a stale or wrong metadata file can make the prompt
 less helpful, but it can never make the tool assert something false about the
 data.
@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 from ruamel.yaml.scalarstring import LiteralScalarString
@@ -75,7 +75,7 @@ class MetadataError(Exception):
 # --------------------------------------------------------------------------- #
 
 class _LenientModel(BaseModel):
-    """Base model that treats a key with nothing under it as absent.
+    """Base model that treats a key with nothing under it as absent, and a bare number as text.
 
     In YAML, a key whose body is only comments parses as None:
 
@@ -86,6 +86,8 @@ class _LenientModel(BaseModel):
     That is what a half-filled-in file looks like, and it should load, not
     raise. Dropping None-valued keys lets each field's default apply.
     """
+
+    model_config = ConfigDict(coerce_numbers_to_str=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -100,6 +102,8 @@ class ColumnValue(_LenientModel):
 
     label: str
     synonyms: List[str] = Field(default_factory=list)
+    #: False when the data holds no such value yet. Set by reconcile, never read from or written to a file.
+    in_data: bool = Field(default=True, exclude=True)
 
     @classmethod
     def coerce(cls, value: Any) -> Any:
@@ -134,7 +138,7 @@ class ColumnMeta(_LenientModel):
         keys are coerced to str here - they're compared against SQL literals as
         text downstream.
 
-        Entries with a blank label are dropped, because a generated scaffold
+        Entries with a blank label and no synonyms are dropped, because a generated scaffold
         pre-fills the real codes and leaves the meanings empty: until someone
         types them, `'CA': ""` has nothing to contribute and must not reach the
         prompt as `'CA'=`.
@@ -146,7 +150,9 @@ class ColumnMeta(_LenientModel):
         for code, meaning in value.items():
             coerced = ColumnValue.coerce(meaning)
             if isinstance(coerced, dict) and not str(coerced.get("label") or "").strip():
-                continue
+                if not coerced.get("synonyms"):
+                    continue
+                coerced = {**coerced, "label": str(code)}  # synonyms alone: the code is its own label
             normalized[str(code)] = coerced
         return normalized
 
@@ -174,7 +180,7 @@ class Relationship(_LenientModel):
     edges would be presenting an invalid join path as valid.
     """
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, coerce_numbers_to_str=True)
 
     #: `from` is a Python keyword, so the field is `from_` with a YAML alias.
     from_: str = Field(alias="from")
@@ -272,6 +278,8 @@ class Metadata(_LenientModel):
     tables: Dict[str, TableMeta] = Field(default_factory=dict)
     relationships: List[Relationship] = Field(default_factory=list)
     examples: List[ExampleQuery] = Field(default_factory=list)
+    #: Things worth knowing that are not wrong, such as a documented value the data does not hold yet.
+    notes: List[str] = Field(default_factory=list, exclude=True)
 
     @property
     def is_empty(self) -> bool:
@@ -418,8 +426,11 @@ def discover(source_path: Path) -> Optional[Path]:
     return None
 
 
-def load(path: Path) -> Metadata:
+def load(path: Path, problems: Optional[List[str]] = None) -> Metadata:
     """Load and validate a metadata file.
+
+    With a ``problems`` list, an entry that doesn't fit is left out and named there, and the rest
+    of the file still loads. Without one, the first such entry raises.
 
     Args:
         path: Path to a YAML metadata file
@@ -444,10 +455,41 @@ def load(path: Path) -> Metadata:
             f"{path.name}: expected a YAML mapping at the top level, got {type(raw).__name__}"
         )
 
-    try:
-        return Metadata.model_validate(raw)
-    except Exception as e:
-        raise MetadataError(f"{path.name}: {e}")
+    while True:
+        try:
+            return Metadata.model_validate(raw)
+        except ValidationError as e:
+            error = e.errors()[0]
+            where = _drop_entry(raw, error["loc"]) if problems is not None else None
+            if where is None:
+                raise MetadataError(f"{path.name}: {e}")
+            problems.append(f"{where}: {error['msg']} - ignored")
+
+
+def _drop_entry(raw: Any, loc: Tuple[Any, ...]) -> Optional[str]:
+    """Remove the smallest entry of ``raw`` that contains ``loc`` and return its place.
+
+    A missing key has no entry of its own, so its parent goes. Keys are matched as text, because
+    a code such as ``1`` was read as a number. None when there is nothing to remove.
+    """
+    parents: List[Tuple[Any, Any]] = []
+    node = raw
+    for part in loc:
+        if isinstance(node, dict):
+            key = next((k for k in node if str(k) == str(part)), None)
+        elif isinstance(node, list) and isinstance(part, int) and part < len(node):
+            key = part
+        else:
+            key = None
+        if key is None:
+            break
+        parents.append((node, key))
+        node = node[key]
+    if not parents:
+        return None
+    parent, key = parents[-1]
+    del parent[key]
+    return ".".join(str(k) for _, k in parents)
 
 
 def _read_yaml_mapping(path: Path) -> Optional[dict]:
@@ -565,8 +607,13 @@ def _reconcile_columns(
     table_meta: TableMeta,
     real_columns: set,
     warnings: List[str],
+    notes: List[str],
 ) -> Dict[str, ColumnMeta]:
-    """Drop column entries, and value codes, that don't exist in the database."""
+    """Drop column entries that don't exist in the database, and mark value codes it doesn't hold.
+
+    Such a code is kept: with "Paid out" documented for 'Matured' and no matured row yet, the right
+    answer to "which are paid out?" is a filter that finds none, not a guess at some other filter.
+    """
     kept: Dict[str, ColumnMeta] = {}
 
     for column, column_meta in table_meta.columns.items():
@@ -579,16 +626,14 @@ def _reconcile_columns(
             if actual is not None:
                 missing = [code for code in column_meta.values if code not in actual]
                 if missing:
-                    warnings.append(
-                        f"{table}.{column}: value(s) not present in the data - "
-                        f"ignored: {', '.join(repr(c) for c in missing)}"
+                    notes.append(
+                        f"{table}.{column}: not in the data yet: {', '.join(repr(c) for c in missing)}"
                     )
                     column_meta = column_meta.model_copy(
                         update={
                             "values": {
-                                code: meaning
+                                code: meaning.model_copy(update={"in_data": code in actual})
                                 for code, meaning in column_meta.values.items()
-                                if code in actual
                             }
                         }
                     )
@@ -742,6 +787,7 @@ def reconcile(
         (reconciled metadata, human-readable warnings)
     """
     warnings: List[str] = []
+    notes: List[str] = []
 
     if metadata.version != SUPPORTED_VERSION:
         warnings.append(
@@ -763,7 +809,7 @@ def reconcile(
         kept_tables[table] = table_meta.model_copy(
             update={
                 "columns": _reconcile_columns(
-                    db_inspector, table, table_meta, columns_by_table[table], warnings
+                    db_inspector, table, table_meta, columns_by_table[table], warnings, notes
                 )
             }
         )
@@ -778,6 +824,7 @@ def reconcile(
             "tables": kept_tables,
             "relationships": relationships,
             "examples": examples,
+            "notes": notes,
         }
     )
 
@@ -824,7 +871,7 @@ def resolve_metadata(
 
     if path is not None:
         try:
-            metadata = load(path)
+            metadata = load(path, warnings)
             logger.info(f"Loaded metadata from {path}")
         except MetadataError as e:
             warnings.append(str(e))
@@ -885,6 +932,51 @@ def _coerce_examples(raw: Any, warnings: List[str]) -> List["ExampleQuery"]:
     return result
 
 
+def _without_invented_values(
+    table_meta: TableMeta, table: str, prose_text: str, db_inspector: DatabaseInspector, warnings: List[str]
+) -> TableMeta:
+    """Leave out value codes the model made up: neither the data nor the prose has them.
+
+    Reconciliation keeps a documented code the data doesn't hold yet, so this is the only place that
+    can still tell a person's code from a model's.
+    """
+    columns = {}
+    for name, column in table_meta.columns.items():
+        actual = _actual_values(db_inspector, table, name) if column.values else None
+        if actual is not None:
+            invented = [c for c in column.values if c not in actual and c.lower() not in prose_text.lower()]
+            if invented:
+                warnings.append(f"{table}.{name}: the model made up the value(s) "
+                                f"{', '.join(repr(c) for c in invented)} - ignored")
+                column = column.model_copy(update={"values": {c: m for c, m in column.values.items() if c not in invented}})
+        columns[name] = column
+    return table_meta.model_copy(update={"columns": columns})
+
+
+def _keep_authored(new: TableMeta, old: TableMeta) -> TableMeta:
+    """``new`` plus everything ``old`` says that ``new`` doesn't: a synonym, unit or value typed by hand
+    or taught from an answer is not in the prose, and regenerating from it must not lose it."""
+
+    def phrases(ours: List[str], theirs: List[str]) -> List[str]:
+        said = {p.strip().lower() for p in ours}
+        return ours + [p for p in theirs if p.strip().lower() not in said]
+
+    columns = dict(new.columns)
+    for name, was in old.columns.items():
+        now = columns.get(name) or ColumnMeta()
+        values = dict(now.values)
+        for code, meaning in was.values.items():
+            ours = values.get(code)
+            values[code] = ours.model_copy(update={"synonyms": phrases(ours.synonyms, meaning.synonyms)}) if ours else meaning
+        columns[name] = now.model_copy(update={
+            "synonyms": phrases(now.synonyms, was.synonyms), "values": values,
+            **{f: getattr(was, f) for f in ("description", "semantic_type", "unit", "pii", "default_time_column")
+               if not getattr(now, f)}})
+    return new.model_copy(update={
+        "columns": columns, "synonyms": phrases(new.synonyms, old.synonyms), "tags": phrases(new.tags, old.tags),
+        "description": new.description or old.description, "grain": new.grain or old.grain})
+
+
 def regenerate_structured(
     prose: Prose,
     llm: Any,
@@ -899,7 +991,8 @@ def regenerate_structured(
     regenerated: its block is copied verbatim from ``existing``, which is what
     lets a legacy hand-authored file survive a Save untouched.
 
-    The result is deliberately **RAW** - not reconciled. ``reconcile()`` remains
+    The result is deliberately **RAW** - not reconciled, except that a value code found in neither the data
+    nor the prose is left out. ``reconcile()`` remains
     the single gate that enforces the additive-never-authoritative guarantee, so
     the LLM here only ever *proposes*; nothing it returns is trusted until it has
     been checked against the live schema.
@@ -926,7 +1019,7 @@ def regenerate_structured(
             return llm.parse_prose_to_metadata(section, text, hint, table=table)
         except Exception as e:
             label = f"table '{table}'" if table else section
-            warnings.append(f"{label} prose: the model call failed ({e}) - left empty")
+            warnings.append(f"{label} prose: the model call failed ({e}) - kept as it was")
             return {}
 
     # Database-wide context.
@@ -934,14 +1027,14 @@ def regenerate_structured(
         hint = context.schema_hint_for_db(db_inspector)
         raw = parse("database", prose.database, hint)
         if not raw:
-            warnings.append("database prose: the model returned nothing usable - left empty")
-            database = DatabaseMeta()
+            warnings.append("database prose: the model returned nothing usable - kept as it was")
+            database = existing.database
         else:
             try:
                 database = DatabaseMeta.model_validate(raw)
             except Exception as e:
                 warnings.append(f"database prose: couldn't read the model output ({e})")
-                database = DatabaseMeta()
+                database = existing.database
     else:
         database = existing.database
 
@@ -951,14 +1044,15 @@ def regenerate_structured(
         hint = context.schema_hint_for_table(db_inspector, name)
         raw = parse("table", text, hint, table=name)
         if not raw:
-            warnings.append(f"table '{name}' prose: the model returned nothing usable - left empty")
-            tables[name] = TableMeta()
+            warnings.append(f"table '{name}' prose: the model returned nothing usable - kept as it was")
+            tables[name] = existing.table(name)
             continue
         try:
-            tables[name] = TableMeta.model_validate(raw)
+            parsed = _without_invented_values(TableMeta.model_validate(raw), name, text, db_inspector, warnings)
+            tables[name] = _keep_authored(parsed, existing.table(name))
         except Exception as e:
             warnings.append(f"table '{name}' prose: couldn't read the model output ({e})")
-            tables[name] = TableMeta()
+            tables[name] = existing.table(name)
     # Preserve structured blocks for tables the prose doesn't mention.
     for name, table_meta in existing.tables.items():
         if name not in prose.tables:
@@ -1284,6 +1378,11 @@ def _codes_matching(values: Dict[str, ColumnValue], needle: str) -> List[str]:
         ):
             matches.append(code)
     return matches
+
+
+def is_documented(metadata: Optional[Metadata], table: str, column: str, value: str) -> bool:
+    """Whether the metadata names this exact code, in the data yet or not."""
+    return metadata is not None and value in metadata.column(table, column).values
 
 
 def resolve_label(
