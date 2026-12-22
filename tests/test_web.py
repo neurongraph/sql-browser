@@ -242,3 +242,38 @@ def test_excel_workbook_offers_metadata_and_loads_only_data(tmp_path):
     assert client.get("/api/config").json()["metadata_suggestion"] is False
 
 # Made with Bob
+
+
+def test_get_metadata_survives_a_bad_entry(db_path, monkeypatch):
+    db_path.with_name("shop.meta.yaml").write_text(
+        "version: 1\ntables:\n  orders:\n    columns:\n      total_cents: {unit: cents, pii: maybe}\n")
+    client = TestClient(create_app(str(db_path), profile=True))
+
+    response = client.get("/api/metadata")
+
+    assert response.status_code == 200
+    assert any("pii" in w for w in response.json()["reconcile"]["warnings"])
+
+
+def test_save_keeps_hand_typed_detail_and_refuses_an_unloadable_file(db_path, monkeypatch):
+    from sql_browser.metadata import MetadataError
+
+    monkeypatch.setattr(LLMQueryTranslator, "parse_prose_to_metadata",
+                        lambda self, section, text, hint, table=None: {"description": "orders"})
+    sidecar = db_path.with_name("shop.meta.yaml")
+    sidecar.write_text("version: 1\ntables:\n  orders:\n    columns:\n      total_cents: {unit: cents, pii: maybe}\n")
+    client = TestClient(create_app(str(db_path), profile=True))
+    body = {"prose": {"database": "", "tables": {"orders": "orders"}, "relationships": "", "examples": ""}}
+
+    saved = client.post("/api/metadata", json=body).json()
+    assert saved["ok"] is True and "unit: cents" in sidecar.read_text()
+    assert any("pii" in w for w in saved["warnings"])
+
+    before = sidecar.read_text()
+
+    def broken(path, problems=None):
+        raise MetadataError("could not read: boom")
+
+    monkeypatch.setattr("sql_browser.web.load", broken)
+    refused = client.post("/api/metadata", json=body).json()
+    assert "boom" in refused["error"] and sidecar.read_text() == before

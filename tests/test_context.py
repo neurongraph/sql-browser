@@ -366,3 +366,10 @@ def test_metadata_sheet_classifier_prompt_includes_title_and_sample():
     assert '"kind"' in prompt
 
 # Made with Bob
+
+
+def test_the_range_hint_stays_when_every_documented_value_is_absent(inspector):
+    attach(inspector, {"tables": {"orders": {"columns": {"total_cents": {"values": {"999": {"label": "ninety-nine"}}}}}}})
+    line = next(l for l in render_schema_context(inspector).splitlines() if "total_cents" in l)
+
+    assert "not in the data yet: '999'=ninety-nine" in line and "range: 700 to 2500" in line

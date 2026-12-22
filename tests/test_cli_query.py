@@ -215,3 +215,29 @@ def test_the_file_artmind_writes_is_read_whole(tmp_path):
     out = json.loads(result.stdout)
     assert result.exit_code == 0 and out["errors"] == []
     assert out["notes"] == ["lab__tools.Lent: not in the data yet: 'Lost'"]
+
+
+def _validate_json(*args):
+    result = runner.invoke(app, ["metadata", "validate", *map(str, args), "--json"])
+    return result, json.loads(result.stdout)
+
+
+def test_validate_json_is_one_object_when_there_is_no_file(duckdb_db):
+    result, out = _validate_json(duckdb_db)
+    assert result.exit_code == 1 and out["errors"] and out["tables"] == [] and out["version"]
+
+
+def test_validate_json_is_one_object_for_broken_yaml(duckdb_db, tmp_path):
+    meta = tmp_path / "m.yaml"
+    meta.write_text("tables: [unclosed\n")
+    result, out = _validate_json(duckdb_db, "--metadata", meta)
+    assert result.exit_code == 1 and out["errors"]
+
+
+def test_validate_json_is_one_object_for_an_unreadable_database(tmp_path):
+    db = tmp_path / "junk.duckdb"
+    db.write_text("this is not a database")
+    meta = tmp_path / "m.yaml"
+    meta.write_text("version: 1\n")
+    result, out = _validate_json(db, "--metadata", meta)
+    assert result.exit_code == 1 and out["errors"]

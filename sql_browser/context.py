@@ -345,6 +345,9 @@ def _render_column(
     # Curated labels supersede the bare value list; they contain it.
     if column_meta.values:
         line += _format_labelled_values(column_profile, column_meta)
+        if (column_profile and column_profile["type"] == "range"
+                and not any(m.in_data for m in column_meta.values.values())):
+            line += format_profile_hint(column_profile)  # nothing documented is in the data: keep the range
     else:
         line += format_profile_hint(column_profile)
 

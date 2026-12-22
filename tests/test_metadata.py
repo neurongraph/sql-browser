@@ -868,3 +868,126 @@ def test_write_document_leaves_a_prose_less_section_untouched(inspector, tmp_pat
     assert set(reloaded.column("orders", "status").values) == {"P", "S"}
 
 # Made with Bob
+
+
+# --------------------------------------------------------------------------- #
+# Review fixes: name only the bad entry, never write over what was typed
+# --------------------------------------------------------------------------- #
+
+def test_unquoted_yaml_keywords_as_names_lose_only_their_entry(tmp_path):
+    path = write(tmp_path / "x.meta.yaml", (
+        "tables:\n  orders:\n    columns:\n      status:\n        values:\n"
+        "          P: Pending\n          No: Never\n          2024-01-05: dated\n          ~: nothing\n"
+        "      Off: {description: x}\n      total_cents: {unit: cents}\n"
+        "  No: {description: y}\n  2024-01-01: {description: d}\n"))
+    problems = []
+    metadata = md.load(path, problems)
+
+    assert set(metadata.tables) == {"orders"}
+    assert set(metadata.table("orders").columns) == {"status", "total_cents"}
+    assert set(metadata.column("orders", "status").values) == {"P"}
+    assert len(problems) == 6 and all("quotes" in p for p in problems)
+    with pytest.raises(md.MetadataError):
+        md.load(path)
+
+
+def test_a_failed_model_call_keeps_relationships_and_examples(inspector):
+    existing = md.Metadata.model_validate({
+        "relationships": [{"from": "orders.customer_id", "to": "customers.id"}],
+        "examples": [{"question": "how many", "sql": "SELECT COUNT(*) FROM orders"}]})
+    prose = md.Prose(relationships="orders join customers", examples="count orders")
+    raw, warnings = md.regenerate_structured(
+        prose, StubLLM({}, fail_sections={"relationships", "examples"}), inspector, existing=existing)
+
+    assert len(raw.relationships) == 1 and len(raw.examples) == 1
+    assert all("kept as it was" in w for w in warnings)
+
+
+def test_a_short_invented_code_inside_a_prose_word_is_still_invented(inspector):
+    llm = StubLLM({"orders": {"columns": {"status": {"values": {"Q": {"label": "Quoted"}}}}}})
+    raw, warnings = md.regenerate_structured(
+        md.Prose(tables={"orders": "the quoted ones"}), llm, inspector)
+
+    assert not raw.column("orders", "status").values
+    assert any("made up the value(s) 'Q'" in w for w in warnings)
+
+
+def test_a_code_differing_by_case_space_or_number_form_uses_the_real_one(inspector):
+    metadata = md.Metadata.model_validate({"tables": {"orders": {"columns": {
+        "status": {"values": {" p ": "Pending", "s": "Shipped"}},
+        "total_cents": {"values": {"1000.0": "ten"}}}}}})
+    reconciled, warnings = md.reconcile(metadata, inspector)
+
+    status = reconciled.column("orders", "status").values
+    assert {c: v.in_data for c, v in status.items()} == {"P": True, "S": True}
+    assert set(reconciled.column("orders", "total_cents").values) == {"1000"}
+    assert len(reconciled.notes) == 3 and not any("not in the data yet" in n for n in reconciled.notes)
+
+    llm = StubLLM({"orders": {"columns": {"status": {"values": {"p": {"label": "Pending"}}}}}})
+    raw, warnings = md.regenerate_structured(md.Prose(tables={"orders": "x"}), llm, inspector)
+    assert "p" in raw.column("orders", "status").values and warnings == []
+
+
+def test_regenerate_keeps_hand_typed_labels_and_explicit_choices(inspector):
+    existing = md.Metadata.model_validate({"tables": {"orders": {"columns": {
+        "status": {"default_time_column": True, "values": {"P": {"label": "Hand typed"}}},
+        "total_cents": {"pii": True}}}}})
+    llm = StubLLM({"orders": {"columns": {
+        "status": {"values": {"P": {"synonyms": ["waiting"]}}},
+        "total_cents": {"pii": False, "default_time_column": True}}}})
+    raw, _ = md.regenerate_structured(md.Prose(tables={"orders": "x"}), llm, inspector, existing=existing)
+
+    assert raw.column("orders", "status").values["P"].label == "Hand typed"
+    assert raw.column("orders", "status").values["P"].synonyms == ["waiting"]
+    assert raw.column("orders", "total_cents").pii is False
+    flags = {c: raw.column("orders", c).default_time_column for c in ("status", "total_cents")}
+    assert flags == {"status": False, "total_cents": True}
+
+
+def test_an_impossible_date_or_a_non_utf8_file_is_a_metadata_error(tmp_path, inspector):
+    bad_date = write(tmp_path / "a.meta.yaml", "tables:\n  orders:\n    description: 2024-13-45\n")
+    binary = tmp_path / "b.meta.yaml"
+    binary.write_bytes(b"tables: \xff\xfe\x00\n")
+    for path in (bad_date, binary):
+        with pytest.raises(md.MetadataError):
+            md.load(path)
+        assert md.load_prose(path).is_empty
+        reconciled, warnings = md.resolve_metadata(inspector, override=path)
+        assert reconciled.is_empty or reconciled.relationships
+        assert any(path.name in w for w in warnings)
+
+
+def test_a_label_claimed_by_a_code_in_the_data_and_one_not_is_not_ambiguous(inspector):
+    metadata = md.Metadata.model_validate({"tables": {"orders": {"columns": {"status": {"values": {
+        "S": {"label": "Shipped", "synonyms": ["done"]}, "Z": {"label": "Archived", "synonyms": ["done"]}}}}}}})
+    inspector.metadata, warnings = md.reconcile(metadata, inspector)
+
+    assert md.resolve_label(inspector.metadata, "orders", "status", "done") == "S"
+    assert not any("claimed by" in w for w in warnings)
+
+
+def test_the_database_block_keeps_hand_typed_terms_the_reply_omits(inspector):
+    existing = md.Metadata.model_validate({"database": {
+        "glossary": [{"term": "A", "means": "old a"}, {"term": "B", "means": "b"}],
+        "rules": ["r1"], "conventions": {"currency": "cents"}}})
+    llm = StubLLM({"database": {"description": "d", "glossary": [{"term": "a", "means": "new a"}]}})
+    raw, _ = md.regenerate_structured(md.Prose(database="x"), llm, inspector, existing=existing)
+
+    assert [(t.term, t.means) for t in raw.database.glossary] == [("a", "new a"), ("B", "b")]
+    assert raw.database.rules == ["r1"] and raw.database.conventions == {"currency": "cents"}
+    assert raw.database.description == "d"
+
+
+def test_small_load_rules(tmp_path):
+    path = write(tmp_path / "x.meta.yaml", (
+        "notes: [x]\ntables:\n  orders:\n  customers:\n    columns:\n      name:\n"
+        "      region: {values: {2: 2024, EU: {in_data: false, label: Europe}}}\n"
+        "relationships:\n  - {to: a.b}\n  - {from: a.b, to: c.d}\n  - {from: a.b}\n"))
+    problems = []
+    metadata = md.load(path, problems)
+
+    assert metadata.notes == []
+    values = metadata.column("customers", "region").values
+    assert values["2"].label == "2024" and values["EU"].in_data is True
+    assert [p.split(":")[0] for p in problems] == ["relationships.0", "relationships.2"]
+    assert set(metadata.tables) == {"orders", "customers"}

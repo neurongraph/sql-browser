@@ -35,7 +35,9 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+import math
+import re
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -89,16 +91,22 @@ class _LenientModel(BaseModel):
 
     model_config = ConfigDict(coerce_numbers_to_str=True)
 
+    #: Keys that are computed, never read from a file.
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ()
+
     @model_validator(mode="before")
     @classmethod
     def _drop_nulls(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            return {key: value for key, value in data.items() if value is not None}
+            return {key: value for key, value in data.items()
+                    if value is not None and key not in cls.NEVER_FROM_FILE}
         return data
 
 
 class ColumnValue(_LenientModel):
     """What one code in a column means, e.g. 'S' -> "Shipped"."""
+
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ("in_data",)
 
     label: str
     synonyms: List[str] = Field(default_factory=list)
@@ -110,6 +118,8 @@ class ColumnValue(_LenientModel):
         """Allow the shorthand ``P: Pending`` alongside ``P: {label: Pending}``."""
         if isinstance(value, str):
             return {"label": value}
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return {"label": str(value)}
         return value
 
 
@@ -148,6 +158,8 @@ class ColumnMeta(_LenientModel):
 
         normalized = {}
         for code, meaning in value.items():
+            if meaning is None:  # a code with nothing under it yet
+                continue
             coerced = ColumnValue.coerce(meaning)
             if isinstance(coerced, dict) and not str(coerced.get("label") or "").strip():
                 if not coerced.get("synonyms"):
@@ -278,6 +290,8 @@ class Metadata(_LenientModel):
     tables: Dict[str, TableMeta] = Field(default_factory=dict)
     relationships: List[Relationship] = Field(default_factory=list)
     examples: List[ExampleQuery] = Field(default_factory=list)
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ("notes",)
+
     #: Things worth knowing that are not wrong, such as a documented value the data does not hold yet.
     notes: List[str] = Field(default_factory=list, exclude=True)
 
@@ -310,7 +324,7 @@ class Prose(_LenientModel):
     The structured blocks above (``Metadata``) are a *generated* artifact: the
     LLM parses each of these prose sections into a structured stanza, which is
     then reconciled against the real schema. Prose is therefore the source of
-    truth, and the structured blocks are overwritten on Save. ``tables`` is keyed
+    truth, and Save regenerates the structured blocks, keeping what was typed by hand. ``tables`` is keyed
     by the real (sanitized) table name so each table is parsed on its own - one
     bad LLM response costs one table, mirroring ``draft_metadata``.
 
@@ -444,7 +458,7 @@ def load(path: Path, problems: Optional[List[str]] = None) -> Metadata:
     """
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as e:
+    except (OSError, ValueError, yaml.YAMLError) as e:  # ValueError: not UTF-8, or a date like 2024-13-45
         raise MetadataError(f"could not read {path.name}: {e}")
 
     # An empty file is a legitimate starting point, not an error.
@@ -455,41 +469,105 @@ def load(path: Path, problems: Optional[List[str]] = None) -> Metadata:
             f"{path.name}: expected a YAML mapping at the top level, got {type(raw).__name__}"
         )
 
+    bad_names = _clean_names(raw)
+    if bad_names and problems is None:
+        raise MetadataError(f"{path.name}: {bad_names[0]}")
+    if problems is not None:
+        problems.extend(bad_names)
+
+    removed: Dict[int, List[int]] = {}
     while True:
         try:
             return Metadata.model_validate(raw)
         except ValidationError as e:
             error = e.errors()[0]
-            where = _drop_entry(raw, error["loc"]) if problems is not None else None
+            where = _drop_entry(raw, error["loc"], removed) if problems is not None else None
             if where is None:
                 raise MetadataError(f"{path.name}: {e}")
             problems.append(f"{where}: {error['msg']} - ignored")
 
 
-def _drop_entry(raw: Any, loc: Tuple[Any, ...]) -> Optional[str]:
+def _clean_names(raw: dict) -> List[str]:
+    """Drop table, column and value entries whose name YAML read as a boolean, date or null.
+
+    ``No:`` is false and ``2024-01-05:`` a date, so the name the person meant is gone. Returns one
+    message per entry dropped. A name read as a number is kept as text.
+    """
+    messages: List[str] = []
+
+    def names(node: Any, where: str) -> Any:
+        """``node`` with only the usable names; an entry with nothing under it becomes {}."""
+        if not isinstance(node, dict):
+            return node
+        clean = {}
+        for key, entry in node.items():
+            if isinstance(key, bool) or key is None or not isinstance(key, (str, int, float)):
+                kind = "null" if key is None else type(key).__name__
+                messages.append(f"{where}: the name {key!r} was read as {kind}; "
+                                f"put it in quotes to keep it - ignored")
+                continue
+            clean[str(key)] = entry
+        return clean
+
+    def entries(node: Any) -> Any:
+        return {k: ({} if v is None else v) for k, v in node.items()} if isinstance(node, dict) else node
+
+    tables = raw.get("tables")
+    if isinstance(tables, dict):
+        tables = entries(names(tables, "tables"))
+        raw["tables"] = tables
+        for table, table_meta in tables.items():
+            if not isinstance(table_meta, dict) or not isinstance(table_meta.get("columns"), dict):
+                continue
+            columns = entries(names(table_meta["columns"], f"tables.{table}.columns"))
+            table_meta["columns"] = columns
+            for column, column_meta in columns.items():
+                if isinstance(column_meta, dict) and isinstance(column_meta.get("values"), dict):
+                    column_meta["values"] = names(column_meta["values"], f"tables.{table}.columns.{column}.values")
+    return messages
+
+
+def _drop_entry(raw: Any, loc: Tuple[Any, ...], removed: Dict[int, List[int]]) -> Optional[str]:
     """Remove the smallest entry of ``raw`` that contains ``loc`` and return its place.
 
     A missing key has no entry of its own, so its parent goes. Keys are matched as text, because
-    a code such as ``1`` was read as a number. None when there is nothing to remove.
+    a code such as ``1`` was read as a number. A list position is reported as it was in the file
+    (``removed`` remembers the entries already taken out of each list). None when there is nothing
+    to remove.
     """
     parents: List[Tuple[Any, Any]] = []
+    names: List[str] = []
     node = raw
     for part in loc:
         if isinstance(node, dict):
             key = next((k for k in node if str(k) == str(part)), None)
+            name = str(key)
         elif isinstance(node, list) and isinstance(part, int) and part < len(node):
             key = part
+            name = str(_original_index(removed.get(id(node), []), part))
         else:
             key = None
         if key is None:
             break
         parents.append((node, key))
+        names.append(name)
         node = node[key]
     if not parents:
         return None
     parent, key = parents[-1]
+    if isinstance(parent, list):
+        removed.setdefault(id(parent), []).append(int(names[-1]))
     del parent[key]
-    return ".".join(str(k) for _, k in parents)
+    return ".".join(names)
+
+
+def _original_index(taken: List[int], index: int) -> int:
+    """The file position of the entry now at ``index``, given the original positions already removed."""
+    original = index
+    for position in sorted(taken):
+        if position <= original:
+            original += 1
+    return original
 
 
 def _read_yaml_mapping(path: Path) -> Optional[dict]:
@@ -501,7 +579,7 @@ def _read_yaml_mapping(path: Path) -> Optional[dict]:
     """
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, ValueError, yaml.YAMLError):
         return None
     return raw if isinstance(raw, dict) else None
 
@@ -601,6 +679,24 @@ def _actual_values(
     return {str(v) for v in values if v is not None}
 
 
+def _same_number(a: str, b: str) -> bool:
+    try:
+        x, y = float(a), float(b)
+    except ValueError:
+        return False
+    return math.isfinite(x) and x == y
+
+
+def _data_value_for(code: str, actual: set) -> Optional[str]:
+    """The value the data holds that ``code`` names: itself, or the one differing only by case, spacing
+    or number form (``1`` and ``1.0``). None when there is none or several."""
+    if code in actual:
+        return code
+    found = [a for a in actual
+             if a.strip().lower() == code.strip().lower() or _same_number(a, code)]
+    return found[0] if len(found) == 1 else None
+
+
 def _reconcile_columns(
     db_inspector: DatabaseInspector,
     table: str,
@@ -624,6 +720,14 @@ def _reconcile_columns(
         if column_meta.values:
             actual = _actual_values(db_inspector, table, column)
             if actual is not None:
+                values = {}
+                for code, meaning in column_meta.values.items():
+                    real = _data_value_for(code, actual)
+                    if real is not None and real != code and real not in column_meta.values:
+                        notes.append(f"{table}.{column}: {code!r} is written {real!r} in the data - used that")
+                        code = real
+                    values[code] = meaning
+                column_meta = column_meta.model_copy(update={"values": values})
                 missing = [code for code in column_meta.values if code not in actual]
                 if missing:
                     notes.append(
@@ -666,7 +770,8 @@ def _warn_on_ambiguous_labels(
                 claims.setdefault(normalized, []).append(code)
 
     for phrase, codes in claims.items():
-        if len(codes) > 1:
+        in_data = [c for c in codes if values[c].in_data]
+        if len(codes) > 1 and len(in_data) != 1:  # the one in the data wins, as resolve_label does
             warnings.append(
                 f"{table}.{column}: {phrase!r} is claimed by "
                 f"{', '.join(repr(c) for c in codes)} - too ambiguous to resolve, "
@@ -944,7 +1049,9 @@ def _without_invented_values(
     for name, column in table_meta.columns.items():
         actual = _actual_values(db_inspector, table, name) if column.values else None
         if actual is not None:
-            invented = [c for c in column.values if c not in actual and c.lower() not in prose_text.lower()]
+            invented = [c for c in column.values
+                        if _data_value_for(c, actual) is None
+                        and not re.search(rf"(?<!\w){re.escape(c)}(?!\w)", prose_text)]
             if invented:
                 warnings.append(f"{table}.{name}: the model made up the value(s) "
                                 f"{', '.join(repr(c) for c in invented)} - ignored")
@@ -961,20 +1068,44 @@ def _keep_authored(new: TableMeta, old: TableMeta) -> TableMeta:
         said = {p.strip().lower() for p in ours}
         return ours + [p for p in theirs if p.strip().lower() not in said]
 
+    def chosen(column: ColumnMeta, field: str) -> bool:
+        """Whether the model set this field itself (an explicit false or 0 counts; blank text doesn't)."""
+        value = getattr(column, field)
+        return field in column.model_fields_set and not (isinstance(value, str) and not value.strip())
+
     columns = dict(new.columns)
     for name, was in old.columns.items():
         now = columns.get(name) or ColumnMeta()
         values = dict(now.values)
         for code, meaning in was.values.items():
             ours = values.get(code)
-            values[code] = ours.model_copy(update={"synonyms": phrases(ours.synonyms, meaning.synonyms)}) if ours else meaning
+            if ours is None:
+                values[code] = meaning
+                continue
+            label = meaning.label if ours.label == code and meaning.label != code else ours.label  # code-only label: typed one stays
+            values[code] = ours.model_copy(update={"label": label, "synonyms": phrases(ours.synonyms, meaning.synonyms)})
         columns[name] = now.model_copy(update={
             "synonyms": phrases(now.synonyms, was.synonyms), "values": values,
             **{f: getattr(was, f) for f in ("description", "semantic_type", "unit", "pii", "default_time_column")
-               if not getattr(now, f)}})
+               if not chosen(now, f)}})
+    # At most one time column per table: the model's own choice wins.
+    flagged = [n for n, c in columns.items() if c.default_time_column]
+    keep = next((n for n in flagged if n in new.columns and new.columns[n].default_time_column), flagged[0] if flagged else None)
+    for n in flagged:
+        if n != keep:
+            columns[n] = columns[n].model_copy(update={"default_time_column": False})
     return new.model_copy(update={
         "columns": columns, "synonyms": phrases(new.synonyms, old.synonyms), "tags": phrases(new.tags, old.tags),
         "description": new.description or old.description, "grain": new.grain or old.grain})
+
+
+def _keep_typed_database(new: DatabaseMeta, old: DatabaseMeta) -> DatabaseMeta:
+    """``new`` plus the glossary terms it doesn't mention, and the rules and conventions it leaves out."""
+    said = {t.term.strip().lower() for t in new.glossary}
+    return new.model_copy(update={
+        "glossary": new.glossary + [t for t in old.glossary if t.term.strip().lower() not in said],
+        "rules": new.rules or old.rules,
+        "conventions": new.conventions or old.conventions})
 
 
 def regenerate_structured(
@@ -1031,7 +1162,7 @@ def regenerate_structured(
             database = existing.database
         else:
             try:
-                database = DatabaseMeta.model_validate(raw)
+                database = _keep_typed_database(DatabaseMeta.model_validate(raw), existing.database)
             except Exception as e:
                 warnings.append(f"database prose: couldn't read the model output ({e})")
                 database = existing.database
@@ -1060,15 +1191,23 @@ def regenerate_structured(
 
     if prose.relationships:
         hint = context.schema_hint_for_db(db_inspector)
-        relationships = _coerce_relationships(
-            parse("relationships", prose.relationships, hint), warnings
-        )
+        reply = parse("relationships", prose.relationships, hint)
+        if reply:
+            relationships = _coerce_relationships(reply, warnings)
+        else:
+            warnings.append("relationships prose: the model returned nothing usable - kept as it was")
+            relationships = existing.relationships
     else:
         relationships = existing.relationships
 
     if prose.examples:
         hint = context.schema_hint_for_db(db_inspector)
-        examples = _coerce_examples(parse("examples", prose.examples, hint), warnings)
+        reply = parse("examples", prose.examples, hint)
+        if reply:
+            examples = _coerce_examples(reply, warnings)
+        else:
+            warnings.append("examples prose: the model returned nothing usable - kept as it was")
+            examples = existing.examples
     else:
         examples = existing.examples
 
@@ -1160,8 +1299,8 @@ def write_document(
         doc.yaml_set_start_comment(
             f"Metadata for {source_name}\n"
             "PROSE IS CANONICAL. Edit the `prose:` blocks below; the structured\n"
-            "blocks are generated from prose and reconciled against the real schema,\n"
-            "so they are overwritten on Save - don't hand-edit them.\n"
+            "blocks are generated from prose and reconciled against the real schema.\n"
+            "Save adds to them and keeps the synonyms, units and values typed by hand.\n"
         )
 
     doc["version"] = SUPPORTED_VERSION
@@ -1258,9 +1397,10 @@ def build_scaffold(
         "#",
         "# Everything here is optional and additive. It adds meaning on top of the",
         "# real schema and can never override it: types and keys always come from the",
-        "# database, and a `values:` entry only labels a code that already exists.",
-        "# Anything naming a table, column or value that isn't in the database is",
-        "# ignored with a warning at startup - run the `metadata` command to see them.",
+        "# database. A `values:` entry labels a code; one the data doesn't hold yet is",
+        "# kept and shown to the model as \"not in the data yet\".",
+        "# A table or column that isn't in the database is ignored with a warning at",
+        "# startup - run the `metadata` command to see them.",
         "#",
         "# Fill in what matters and delete the rest. Empty entries are ignored.",
         "",
@@ -1418,6 +1558,8 @@ def resolve_label(
         return None
 
     matches = _codes_matching(values, value.strip().lower())
+    if len(matches) > 1:  # a code the data doesn't hold can't be what the question means
+        matches = [m for m in matches if values[m].in_data] or matches
     if len(matches) == 1:
         return matches[0]
     if matches:

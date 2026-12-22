@@ -712,12 +712,13 @@ def _regenerate_metadata(
         )
         raise typer.Exit(1)
 
+    load_problems: List[str] = []
     try:
-        existing = load(sidecar)
-    except MetadataError:
-        # The prose is what we're regenerating from; unreadable structured
-        # blocks just mean nothing to preserve for prose-less sections.
-        existing = Metadata()
+        existing = load(sidecar, load_problems)
+    except MetadataError as e:
+        # Writing now would replace what was typed by hand with nothing.
+        typer.echo(f"Error: {e}\nNothing was changed.", err=True)
+        raise typer.Exit(1)
 
     inspector = create_inspector(source)
     try:
@@ -741,7 +742,7 @@ def _regenerate_metadata(
     finally:
         inspector.disconnect()
 
-    warnings = gen_warnings + recon_warnings
+    warnings = load_problems + gen_warnings + recon_warnings
     typer.echo(
         f"\nWrote {sidecar} "
         f"({_count_items(reconciled)} fact(s) kept, {len(recon_warnings)} dropped)."
@@ -1109,7 +1110,7 @@ def query_command(
         except Exception as e:
             logger.error(f"LLM translation error: {e}")
             if json_output:
-                    print(json.dumps({
+                print(json.dumps({
                     "question": question,
                     "sql": "",
                     "rows": [],
@@ -1128,7 +1129,7 @@ def query_command(
             msg = "Generated query is not read-only. Only SELECT queries are allowed."
             logger.warning(msg)
             if json_output:
-                    print(json.dumps({
+                print(json.dumps({
                     "question": question,
                     "sql": sql,
                     "rows": [],
@@ -1308,21 +1309,28 @@ def metadata_validate_command(
     ),
 ) -> None:
     """Reconcile metadata against live schema and report warnings."""
+    from . import __version__
+
+    def fail(reasons: List[str]) -> None:
+        """One JSON object (or the plain messages) for a run that can't validate at all."""
+        if json_output:
+            print(json.dumps({"version": __version__, "tables": [], "errors": reasons, "notes": []}, indent=2))
+        else:
+            for reason in reasons:
+                typer.echo(f"Error: {reason}", err=True)
+        raise typer.Exit(1)
+
     target_meta = metadata or discover(database)
     if target_meta is None or not target_meta.exists():
-        typer.echo(
-            f"Error: no metadata file found for '{database.name}'.", err=True
-        )
-        raise typer.Exit(1)
+        fail([f"no metadata file found for '{database.name}'."])
 
     try:
         inspector = create_inspector(database)
     except ExcelLoadError as e:
         logger.error(f"Failed to load Excel workbook: {e}")
-        typer.echo(f"Error: could not load '{database.name}':", err=True)
-        for issue in e.issues:
-            typer.echo(f"  - {issue}", err=True)
-        raise typer.Exit(1)
+        fail([f"could not load '{database.name}'", *e.issues])
+    except Exception as e:
+        fail([f"could not open '{database.name}': {e}"])
 
     try:
         inspector.connect()
@@ -1335,11 +1343,15 @@ def metadata_validate_command(
             problems.append(str(e))
         reconciled_meta, warnings = reconcile(loaded, inspector)
         warnings = problems + warnings
+    except Exception as e:
+        fail([f"could not read '{database.name}': {e}"])
     finally:
-        inspector.disconnect()
+        try:
+            inspector.disconnect()
+        except Exception:
+            pass
 
     if json_output:
-        from . import __version__
         print(json.dumps({
             "version": __version__,
             "tables": sorted(reconciled_meta.tables),

@@ -307,3 +307,35 @@ def test_profile_command_rebuilds_the_prompt(db_path):
         session.db_inspector.disconnect()
 
 # Made with Bob
+
+
+def test_regenerate_keeps_hand_typed_detail_next_to_a_bad_entry(db_path, monkeypatch):
+    _stub_parse(monkeypatch, {"description": "orders"})
+    sidecar = db_path.with_name("shop.meta.yaml")
+    sidecar.write_text(
+        "version: 1\nprose:\n  tables:\n    orders: |\n      orders\n"
+        "tables:\n  orders:\n    columns:\n      total_cents: {unit: cents, pii: maybe}\n")
+
+    result = runner.invoke(app, ["--regenerate-metadata", str(db_path)])
+
+    assert result.exit_code == 0
+    assert "unit: cents" in sidecar.read_text()
+    assert "pii" in result.output
+
+
+def test_regenerate_refuses_to_write_when_the_file_cannot_be_loaded(db_path, monkeypatch):
+    from sql_browser.metadata import MetadataError
+
+    def broken(path, problems=None):
+        raise MetadataError("could not read shop.meta.yaml: boom")
+
+    _stub_parse(monkeypatch, {"description": "orders"})
+    monkeypatch.setattr("sql_browser.cli.load", broken)
+    sidecar = db_path.with_name("shop.meta.yaml")
+    text = "version: 1\nprose:\n  tables:\n    orders: |\n      orders\n"
+    sidecar.write_text(text)
+
+    result = runner.invoke(app, ["--regenerate-metadata", str(db_path)])
+
+    assert result.exit_code == 1 and "boom" in result.output
+    assert sidecar.read_text() == text
