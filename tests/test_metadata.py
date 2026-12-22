@@ -1126,3 +1126,37 @@ def test_a_reply_code_is_mapped_to_the_real_or_documented_one_before_merging(ins
     values = raw.column("orders", "status").values
     assert set(values) == {"P", "Later"} and values["P"].label == "Pending"
     assert values["Later"].synonyms == ["soon"] and warnings == []
+
+
+def test_merge_keys_load_and_repeated_keys_are_still_found(tmp_path):
+    path = write(tmp_path / "m.meta.yaml", (
+        "base: &base {unit: cents}\ntables:\n  orders:\n    columns:\n      total_cents:\n        <<: *base\n        description: d\n"))
+    loaded = md.load(path)
+    assert loaded.column("orders", "total_cents").unit == "cents"
+
+    twice = write(tmp_path / "t.meta.yaml", "base: &b {unit: x}\ntables:\n  a:\n    <<: *b\n  a: {}\n")
+    problems = []
+    md.load(twice, problems)
+    assert any("'a'" in p and "twice" in p for p in problems)
+
+
+def test_a_matching_reply_entry_keeps_the_typed_note_cardinality_and_database_description(inspector):
+    existing = md.Metadata.model_validate({
+        "database": {"description": "typed description"},
+        "relationships": [{"from": "orders.customer_id", "to": "customers.id", "note": "typed", "cardinality": "many_to_one"}],
+        "examples": [{"question": "how many", "sql": "SELECT 1"}]})
+    llm = StubLLM({
+        "database": {"rules": ["r"]},
+        "relationships": {"relationships": [{"from": "orders.customer_id", "to": "customers.id"}]},
+        "examples": {"examples": [{"question": "How many", "sql": "SELECT 2"}]}})
+    prose = md.Prose(database="x", relationships="y", examples="z")
+    raw, _ = md.regenerate_structured(prose, llm, inspector, existing=existing)
+
+    assert raw.database.description == "typed description" and raw.database.rules == ["r"]
+    assert (raw.relationships[0].note, raw.relationships[0].cardinality) == ("typed", "many_to_one")
+    assert [e.sql for e in raw.examples] == ["SELECT 2"]
+
+
+def test_prose_line_ends_are_normalised():
+    prose = md.Prose.model_validate({"database": "a\r\nb\r\n", "tables": {"orders": "x\r\ny"}})
+    assert prose.database == "a\nb" and prose.tables == {"orders": "x\ny"}

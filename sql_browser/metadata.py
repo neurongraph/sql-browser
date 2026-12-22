@@ -349,7 +349,7 @@ class Prose(_LenientModel):
         omits it, or the file would look perpetually stale.
         """
         if isinstance(value, str):
-            return value.strip() or None
+            return value.replace("\r\n", "\n").replace("\r", "\n").strip() or None
         return value
 
     @field_validator("tables", mode="before")
@@ -361,7 +361,7 @@ class Prose(_LenientModel):
         cleaned = {}
         for name, text in value.items():
             if isinstance(text, str) and text.strip():
-                cleaned[str(name)] = text.strip()
+                cleaned[str(name)] = text.replace("\r\n", "\n").replace("\r", "\n").strip()
         return cleaned
 
     @property
@@ -506,6 +506,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
         seen = set()
         for key_node, _ in getattr(node, "value", []):
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
             try:
                 key = self.construct_object(key_node, deep=True)
                 if key in seen and str(key) not in self.duplicates:
@@ -1192,6 +1194,7 @@ def _keep_typed_database(new: DatabaseMeta, old: DatabaseMeta) -> DatabaseMeta:
     """``new`` plus the glossary terms it doesn't mention, and the rules and conventions it leaves out."""
     said = {t.term.strip().lower() for t in new.glossary}
     return new.model_copy(update={
+        "description": new.description or old.description,
         "glossary": new.glossary + [t for t in old.glossary if t.term.strip().lower() not in said],
         "rules": new.rules or old.rules,
         "conventions": new.conventions or old.conventions})
@@ -1284,6 +1287,10 @@ def regenerate_structured(
         reply = parse("relationships", prose.relationships, hint)
         if reply:
             relationships = _coerce_relationships(reply, warnings)
+            typed = {r.key: r for r in existing.relationships}
+            relationships = [  # what the reply leaves out of an edge it names stays as typed
+                r.model_copy(update={f: getattr(typed[r.key], f) for f in ("note", "cardinality")
+                                     if not getattr(r, f) and r.key in typed}) for r in relationships]
             relationships += [r for r in existing.relationships if r.key not in {n.key for n in relationships}]
         else:
             warnings.append("relationships prose: the model returned nothing usable - kept as it was")
