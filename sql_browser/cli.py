@@ -1,5 +1,6 @@
 """Command-line interface for SQL Browser."""
 
+import json
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -702,6 +703,14 @@ def _regenerate_metadata(
         )
         raise typer.Exit(1)
 
+    load_problems: List[str] = []
+    try:
+        existing = load(sidecar, load_problems)
+    except MetadataError as e:
+        # Writing now would replace what was typed by hand with nothing.
+        typer.echo(f"Error: {e}\nNothing was changed.", err=True)
+        raise typer.Exit(1)
+
     prose = load_prose(sidecar)
     if prose.is_empty:
         typer.echo(
@@ -710,13 +719,6 @@ def _regenerate_metadata(
             err=True,
         )
         raise typer.Exit(1)
-
-    try:
-        existing = load(sidecar)
-    except MetadataError:
-        # The prose is what we're regenerating from; unreadable structured
-        # blocks just mean nothing to preserve for prose-less sections.
-        existing = Metadata()
 
     inspector = create_inspector(source)
     try:
@@ -734,13 +736,17 @@ def _regenerate_metadata(
         )
         reconciled, recon_warnings = reconcile(raw, inspector)
 
-        write_document(
-            sidecar, prose, raw, source_name=source.name, model=model
-        )
+        try:
+            write_document(
+                sidecar, prose, raw, source_name=source.name, model=model
+            )
+        except MetadataError as e:
+            typer.echo(f"Error: {e}\nNothing was changed.", err=True)
+            raise typer.Exit(1)
     finally:
         inspector.disconnect()
 
-    warnings = gen_warnings + recon_warnings
+    warnings = load_problems + gen_warnings + recon_warnings
     typer.echo(
         f"\nWrote {sidecar} "
         f"({_count_items(reconciled)} fact(s) kept, {len(recon_warnings)} dropped)."
@@ -1063,7 +1069,6 @@ def query_command(
     except Exception as e:
         logger.error(f"Failed to connect to database: {e}")
         if json_output:
-            import json
             print(json.dumps({
                 "question": question,
                 "sql": "",
@@ -1109,7 +1114,6 @@ def query_command(
         except Exception as e:
             logger.error(f"LLM translation error: {e}")
             if json_output:
-                import json
                 print(json.dumps({
                     "question": question,
                     "sql": "",
@@ -1129,7 +1133,6 @@ def query_command(
             msg = "Generated query is not read-only. Only SELECT queries are allowed."
             logger.warning(msg)
             if json_output:
-                import json
                 print(json.dumps({
                     "question": question,
                     "sql": sql,
@@ -1197,7 +1200,6 @@ def query_command(
 
                 if not repaired_ok:
                     if json_output:
-                        import json
                         print(json.dumps({
                             "question": question,
                             "sql": sql,
@@ -1212,7 +1214,6 @@ def query_command(
                     raise typer.Exit(1)
 
         if json_output:
-            import json
             payload = {
                 "question": question,
                 "sql": sql,
@@ -1305,31 +1306,63 @@ def metadata_validate_command(
         dir_okay=False,
         readable=True,
     ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Print {version, tables, errors, notes} as JSON; exits 1 when there are errors",
+    ),
 ) -> None:
     """Reconcile metadata against live schema and report warnings."""
+    from . import __version__
+
+    def fail(reasons: List[str]) -> None:
+        """One JSON object (or the plain messages) for a run that can't validate at all."""
+        if json_output:
+            print(json.dumps({"version": __version__, "tables": [], "errors": reasons, "notes": []}, indent=2))
+        else:
+            for reason in reasons:
+                typer.echo(f"Error: {reason}", err=True)
+        raise typer.Exit(1)
+
     target_meta = metadata or discover(database)
     if target_meta is None or not target_meta.exists():
-        typer.echo(
-            f"Error: no metadata file found for '{database.name}'.", err=True
-        )
-        raise typer.Exit(1)
+        fail([f"no metadata file found for '{database.name}'."])
 
     try:
         inspector = create_inspector(database)
     except ExcelLoadError as e:
         logger.error(f"Failed to load Excel workbook: {e}")
-        typer.echo(f"Error: could not load '{database.name}':", err=True)
-        for issue in e.issues:
-            typer.echo(f"  - {issue}", err=True)
-        raise typer.Exit(1)
+        fail([f"could not load '{database.name}'", *e.issues])
+    except Exception as e:
+        fail([f"could not open '{database.name}': {e}"])
 
     try:
         inspector.connect()
         inspector.profile = profile_database(inspector)
-        loaded = load(target_meta)
+        problems: List[str] = []
+        try:
+            loaded = load(target_meta, problems)
+        except MetadataError as e:
+            loaded = Metadata()
+            problems.append(str(e))
         reconciled_meta, warnings = reconcile(loaded, inspector)
+        warnings = problems + warnings
+    except Exception as e:
+        fail([f"could not read '{database.name}': {e}"])
     finally:
-        inspector.disconnect()
+        try:
+            inspector.disconnect()
+        except Exception:
+            pass
+
+    if json_output:
+        print(json.dumps({
+            "version": __version__,
+            "tables": sorted(reconciled_meta.tables),
+            "errors": warnings,
+            "notes": reconciled_meta.notes,
+        }, indent=2))
+        raise typer.Exit(1 if warnings else 0)
 
     typer.echo(f"Validating {target_meta.name} against {database.name}...")
     typer.echo(f"Loaded {len(reconciled_meta.tables)} table(s), {len(reconciled_meta.relationships)} relationship(s).")
@@ -1339,6 +1372,8 @@ def metadata_validate_command(
             typer.echo(f"  - {w}", err=True)
     else:
         typer.echo("Metadata is valid. 0 warnings.")
+    for note in reconciled_meta.notes:
+        typer.echo(f"  note: {note}")
 
 
 @metadata_app.command(name="regenerate")

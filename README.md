@@ -233,18 +233,19 @@ What each part buys you:
 
 The file is **additive, never authoritative**. Types and keys always come from
 the database, and the set of values a column contains always comes from the data
-itself — a `values:` entry only attaches a label to a code that already exists.
-Anything naming a table, column or value that isn't there is dropped and
-reported, not trusted:
+itself. A `values:` entry attaches a label to a code. If the data has no such
+code yet, the entry is kept and shown to the model as "not in the data yet", so
+a question about it gets an empty answer rather than a guess at another filter.
+A table or column that isn't there is dropped and reported:
 
 ```
 ⚠ orders.statuz: no such column - ignored
-⚠ orders.status: value(s) not present in the data - ignored: 'Z'
+note: orders.status: not in the data yet: 'Z'
 ```
 
 So a stale metadata file can make the prompt less helpful, but it can't make the
-tool assert something false about your data. Nothing that fails this check ever
-reaches the model. Missing files, unparseable YAML and drifted schemas all
+tool assert something false about your data. A table or column that fails this
+check never reaches the model. Missing files, unparseable YAML and drifted schemas all
 degrade to warnings — you always get a usable session.
 
 Everything in the file is optional; a half-filled-in file is normal and loads

@@ -14,8 +14,8 @@ the design:
 
 **Metadata is additive, never authoritative.** Types, keys and the set of values
 a column contains always come from the database. A `values:` block only attaches
-labels and synonyms to codes that already exist. Anything in the file that
-doesn't exist in the database is dropped and reported as a warning. The result
+labels and synonyms to codes; one the data doesn't hold is shown to the model as "not in
+the data yet". A table or column that doesn't exist is dropped and reported as a warning. The result
 is a guarantee worth having: a stale or wrong metadata file can make the prompt
 less helpful, but it can never make the tool assert something false about the
 data.
@@ -35,13 +35,15 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+import math
+import re
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
-from ruamel.yaml.scalarstring import LiteralScalarString
+from ruamel.yaml.scalarstring import LiteralScalarString, ScalarString, SingleQuotedScalarString
 
 from .database import DatabaseInspector
 from .logger import get_logger
@@ -75,7 +77,7 @@ class MetadataError(Exception):
 # --------------------------------------------------------------------------- #
 
 class _LenientModel(BaseModel):
-    """Base model that treats a key with nothing under it as absent.
+    """Base model that treats a key with nothing under it as absent, and a bare number as text.
 
     In YAML, a key whose body is only comments parses as None:
 
@@ -87,25 +89,37 @@ class _LenientModel(BaseModel):
     raise. Dropping None-valued keys lets each field's default apply.
     """
 
+    model_config = ConfigDict(coerce_numbers_to_str=True)
+
+    #: Keys that are computed, never read from a file.
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ()
+
     @model_validator(mode="before")
     @classmethod
     def _drop_nulls(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            return {key: value for key, value in data.items() if value is not None}
+            return {key: value for key, value in data.items()
+                    if value is not None and key not in cls.NEVER_FROM_FILE}
         return data
 
 
 class ColumnValue(_LenientModel):
     """What one code in a column means, e.g. 'S' -> "Shipped"."""
 
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ("in_data",)
+
     label: str
     synonyms: List[str] = Field(default_factory=list)
+    #: False when the data holds no such value yet. Set by reconcile, never read from or written to a file.
+    in_data: bool = Field(default=True, exclude=True)
 
     @classmethod
     def coerce(cls, value: Any) -> Any:
         """Allow the shorthand ``P: Pending`` alongside ``P: {label: Pending}``."""
         if isinstance(value, str):
             return {"label": value}
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return {"label": str(value)}
         return value
 
 
@@ -134,7 +148,7 @@ class ColumnMeta(_LenientModel):
         keys are coerced to str here - they're compared against SQL literals as
         text downstream.
 
-        Entries with a blank label are dropped, because a generated scaffold
+        Entries with a blank label and no synonyms are dropped, because a generated scaffold
         pre-fills the real codes and leaves the meanings empty: until someone
         types them, `'CA': ""` has nothing to contribute and must not reach the
         prompt as `'CA'=`.
@@ -144,9 +158,13 @@ class ColumnMeta(_LenientModel):
 
         normalized = {}
         for code, meaning in value.items():
+            if meaning is None:  # a code with nothing under it yet
+                continue
             coerced = ColumnValue.coerce(meaning)
             if isinstance(coerced, dict) and not str(coerced.get("label") or "").strip():
-                continue
+                if not coerced.get("synonyms"):
+                    continue
+                coerced = {**coerced, "label": str(code)}  # synonyms alone: the code is its own label
             normalized[str(code)] = coerced
         return normalized
 
@@ -174,7 +192,7 @@ class Relationship(_LenientModel):
     edges would be presenting an invalid join path as valid.
     """
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, coerce_numbers_to_str=True)
 
     #: `from` is a Python keyword, so the field is `from_` with a YAML alias.
     from_: str = Field(alias="from")
@@ -272,6 +290,10 @@ class Metadata(_LenientModel):
     tables: Dict[str, TableMeta] = Field(default_factory=dict)
     relationships: List[Relationship] = Field(default_factory=list)
     examples: List[ExampleQuery] = Field(default_factory=list)
+    NEVER_FROM_FILE: ClassVar[Tuple[str, ...]] = ("notes",)
+
+    #: Things worth knowing that are not wrong, such as a documented value the data does not hold yet.
+    notes: List[str] = Field(default_factory=list, exclude=True)
 
     @property
     def is_empty(self) -> bool:
@@ -302,7 +324,7 @@ class Prose(_LenientModel):
     The structured blocks above (``Metadata``) are a *generated* artifact: the
     LLM parses each of these prose sections into a structured stanza, which is
     then reconciled against the real schema. Prose is therefore the source of
-    truth, and the structured blocks are overwritten on Save. ``tables`` is keyed
+    truth, and Save regenerates the structured blocks, keeping what was typed by hand. ``tables`` is keyed
     by the real (sanitized) table name so each table is parsed on its own - one
     bad LLM response costs one table, mirroring ``draft_metadata``.
 
@@ -327,7 +349,7 @@ class Prose(_LenientModel):
         omits it, or the file would look perpetually stale.
         """
         if isinstance(value, str):
-            return value.strip() or None
+            return value.replace("\r\n", "\n").replace("\r", "\n").strip() or None
         return value
 
     @field_validator("tables", mode="before")
@@ -339,7 +361,7 @@ class Prose(_LenientModel):
         cleaned = {}
         for name, text in value.items():
             if isinstance(text, str) and text.strip():
-                cleaned[str(name)] = text.strip()
+                cleaned[str(name)] = text.replace("\r\n", "\n").replace("\r", "\n").strip()
         return cleaned
 
     @property
@@ -418,8 +440,11 @@ def discover(source_path: Path) -> Optional[Path]:
     return None
 
 
-def load(path: Path) -> Metadata:
+def load(path: Path, problems: Optional[List[str]] = None) -> Metadata:
     """Load and validate a metadata file.
+
+    With a ``problems`` list, an entry that doesn't fit is left out and named there, and the rest
+    of the file still loads. Without one, the first such entry raises.
 
     Args:
         path: Path to a YAML metadata file
@@ -431,10 +456,15 @@ def load(path: Path) -> Metadata:
         MetadataError: The file can't be read, isn't a YAML mapping, or doesn't
             match the expected structure
     """
+    loader = None
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as e:
+        loader = _UniqueKeyLoader(path.read_text(encoding="utf-8"))
+        raw = loader.get_single_data()
+    except (OSError, ValueError, yaml.YAMLError) as e:  # ValueError: not UTF-8, or a date like 2024-13-45
         raise MetadataError(f"could not read {path.name}: {e}")
+    finally:
+        if loader is not None:
+            loader.dispose()
 
     # An empty file is a legitimate starting point, not an error.
     if raw is None:
@@ -444,10 +474,193 @@ def load(path: Path) -> Metadata:
             f"{path.name}: expected a YAML mapping at the top level, got {type(raw).__name__}"
         )
 
-    try:
-        return Metadata.model_validate(raw)
-    except Exception as e:
-        raise MetadataError(f"{path.name}: {e}")
+    bad_names = [f"{key!r} appears twice - the last one is used" for key in loader.duplicates]
+    bad_names += _clean_names(raw)
+    if bad_names and problems is None:
+        raise MetadataError(f"{path.name}: {bad_names[0]}")
+    if problems is not None:
+        problems.extend(bad_names)
+    unknown = _unknown_key_notes(raw)
+
+    removed: Dict[int, List[int]] = {}
+    while True:
+        try:
+            loaded = Metadata.model_validate(raw)
+            loaded.notes = unknown
+            return loaded
+        except ValidationError as e:
+            error = e.errors()[0]
+            where = _drop_entry(raw, error["loc"], removed) if problems is not None else None
+            if where is None:
+                raise MetadataError(f"{path.name}: {e}")
+            problems.append(f"{where}: {error['msg']} - ignored")
+
+
+_STR_TAG = "tag:yaml.org,2002:str"
+_NULL_TAG = "tag:yaml.org,2002:null"
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """PyYAML's loader, noting a key written twice in one mapping (PyYAML keeps the last)."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self.duplicates: List[str] = []
+
+    @staticmethod
+    def _as_text(node: Any, keep_null: bool = True) -> None:
+        """Read a plain scalar as the text written (``No``, ``007``, ``12:30``), not as a YAML 1.1 value."""
+        if isinstance(node, yaml.ScalarNode) and not (keep_null and node.tag == _NULL_TAG):
+            node.tag = _STR_TAG
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
+        seen = set()
+        for key_node, value_node in getattr(node, "value", []):
+            if key_node.tag == _MERGE_TAG:
+                continue
+            # Names are text. So are the words people write: synonyms, labels, a code's shorthand label.
+            if isinstance(key_node, yaml.ScalarNode):
+                self._as_text(key_node, keep_null=False)  # a name is text, even ``~``
+                word = key_node.value
+                if word == "synonyms" and isinstance(value_node, yaml.SequenceNode):
+                    for item in value_node.value:
+                        self._as_text(item)
+                elif word == "label":
+                    self._as_text(value_node)
+                elif word == "values" and isinstance(value_node, yaml.MappingNode):
+                    for _code, meaning in value_node.value:
+                        self._as_text(meaning)
+            try:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen and str(key) not in self.duplicates:
+                    self.duplicates.append(str(key))
+                seen.add(key)
+            except TypeError:  # an unhashable key: leave it to the normal error
+                break
+        return super().construct_mapping(node, deep)
+
+
+def _known_keys(model: Any) -> set:
+    keys = set(model.model_fields) | set(model.NEVER_FROM_FILE)
+    keys |= {f.alias for f in model.model_fields.values() if f.alias}
+    return keys
+
+
+def _unknown_key_notes(raw: dict) -> List[str]:
+    """Name every key the metadata doesn't use (``owner:``, a misspelt ``synonym:``): a note, not an error."""
+    notes: List[str] = []
+
+    def check(node: Any, model: Any, where: str, extra: Tuple[str, ...] = ()) -> None:
+        if isinstance(node, dict):
+            known = _known_keys(model) | set(extra)
+            for key in node:
+                if str(key) not in known:
+                    notes.append(f"{where or 'top level'}: unknown key {str(key)!r} - not used")
+
+    check(raw, Metadata, "", ("prose", "_generated"))
+    check(raw.get("database"), DatabaseMeta, "database")
+    for list_key, model in (("relationships", Relationship), ("examples", ExampleQuery)):
+        if isinstance(raw.get(list_key), list):
+            for i, item in enumerate(raw[list_key]):
+                check(item, model, f"{list_key}.{i}")
+    tables = raw.get("tables")
+    for table, table_meta in (tables.items() if isinstance(tables, dict) else []):
+        check(table_meta, TableMeta, f"tables.{table}")
+        columns = table_meta.get("columns") if isinstance(table_meta, dict) else None
+        for column, column_meta in (columns.items() if isinstance(columns, dict) else []):
+            check(column_meta, ColumnMeta, f"tables.{table}.columns.{column}")
+            values = column_meta.get("values") if isinstance(column_meta, dict) else None
+            for code, meaning in (values.items() if isinstance(values, dict) else []):
+                check(meaning, ColumnValue, f"tables.{table}.columns.{column}.values.{code}")
+    return notes
+
+
+def _clean_names(raw: dict) -> List[str]:
+    """Drop table, column and value entries whose name YAML read as a boolean, date or null.
+
+    ``No:`` is false and ``2024-01-05:`` a date, so the name the person meant is gone. Returns one
+    message per entry dropped. A name read as a number is kept as text.
+    """
+    messages: List[str] = []
+
+    def names(node: Any, where: str) -> Any:
+        """``node`` with only the usable names; an entry with nothing under it becomes {}."""
+        if not isinstance(node, dict):
+            return node
+        clean = {}
+        for key, entry in node.items():
+            if isinstance(key, bool) or key is None or not isinstance(key, (str, int, float)):
+                kind = "null" if key is None else type(key).__name__
+                messages.append(f"{where}: the name {key!r} was read as {kind}; "
+                                f"put it in quotes to keep it - ignored")
+                continue
+            clean[str(key)] = entry
+        return clean
+
+    def entries(node: Any) -> Any:
+        return {k: ({} if v is None else v) for k, v in node.items()} if isinstance(node, dict) else node
+
+    database = raw.get("database")
+    if isinstance(database, dict) and isinstance(database.get("conventions"), dict):
+        database["conventions"] = names(database["conventions"], "database.conventions")
+
+    tables = raw.get("tables")
+    if isinstance(tables, dict):
+        tables = entries(names(tables, "tables"))
+        raw["tables"] = tables
+        for table, table_meta in tables.items():
+            if not isinstance(table_meta, dict) or not isinstance(table_meta.get("columns"), dict):
+                continue
+            columns = entries(names(table_meta["columns"], f"tables.{table}.columns"))
+            table_meta["columns"] = columns
+            for column, column_meta in columns.items():
+                if isinstance(column_meta, dict) and isinstance(column_meta.get("values"), dict):
+                    column_meta["values"] = names(column_meta["values"], f"tables.{table}.columns.{column}.values")
+    return messages
+
+
+def _drop_entry(raw: Any, loc: Tuple[Any, ...], removed: Dict[int, List[int]]) -> Optional[str]:
+    """Remove the smallest entry of ``raw`` that contains ``loc`` and return its place.
+
+    A missing key has no entry of its own, so its parent goes. Keys are matched as text, because
+    a code such as ``1`` was read as a number. A list position is reported as it was in the file
+    (``removed`` remembers the entries already taken out of each list). None when there is nothing
+    to remove.
+    """
+    parents: List[Tuple[Any, Any]] = []
+    names: List[str] = []
+    node = raw
+    for part in loc:
+        if isinstance(node, dict):
+            key = next((k for k in node if str(k) == str(part)), None)
+            name = str(key)
+        elif isinstance(node, list) and isinstance(part, int) and part < len(node):
+            key = part
+            name = str(_original_index(removed.get(id(node), []), part))
+        else:
+            key = None
+        if key is None:
+            break
+        parents.append((node, key))
+        names.append(name)
+        node = node[key]
+    if not parents:
+        return None
+    parent, key = parents[-1]
+    if isinstance(parent, list):
+        removed.setdefault(id(parent), []).append(int(names[-1]))
+    del parent[key]
+    return ".".join(names)
+
+
+def _original_index(taken: List[int], index: int) -> int:
+    """The file position of the entry now at ``index``, given the original positions already removed."""
+    original = index
+    for position in sorted(taken):
+        if position <= original:
+            original += 1
+    return original
 
 
 def _read_yaml_mapping(path: Path) -> Optional[dict]:
@@ -459,7 +672,7 @@ def _read_yaml_mapping(path: Path) -> Optional[dict]:
     """
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, ValueError, yaml.YAMLError):
         return None
     return raw if isinstance(raw, dict) else None
 
@@ -559,14 +772,47 @@ def _actual_values(
     return {str(v) for v in values if v is not None}
 
 
+def _same_number(a: str, b: str) -> bool:
+    try:
+        x, y = float(a), float(b)
+    except ValueError:
+        return False
+    return math.isfinite(x) and x == y
+
+
+def _is_numeric_column(db_inspector: DatabaseInspector, table: str, column: str) -> bool:
+    try:
+        for col in db_inspector.get_table_schema(table):
+            if col["name"] == column:
+                return bool(re.search(r"INT|REAL|FLOA|DOUB|DEC|NUM", str(col.get("type") or "").upper()))
+    except Exception:
+        pass
+    return False
+
+
+def _data_value_for(code: str, actual: set, numeric: bool = False) -> Optional[str]:
+    """The value the data holds that ``code`` names: itself, or the one differing only by case or spacing,
+    or in a numeric column by number form (``1`` and ``1.0``). None when there is none or several."""
+    if code in actual:
+        return code
+    found = [a for a in actual
+             if a.strip().lower() == code.strip().lower() or (numeric and _same_number(a, code))]
+    return found[0] if len(found) == 1 else None
+
+
 def _reconcile_columns(
     db_inspector: DatabaseInspector,
     table: str,
     table_meta: TableMeta,
     real_columns: set,
     warnings: List[str],
+    notes: List[str],
 ) -> Dict[str, ColumnMeta]:
-    """Drop column entries, and value codes, that don't exist in the database."""
+    """Drop column entries that don't exist in the database, and mark value codes it doesn't hold.
+
+    Such a code is kept: with "Paid out" documented for 'Matured' and no matured row yet, the right
+    answer to "which are paid out?" is a filter that finds none, not a guess at some other filter.
+    """
     kept: Dict[str, ColumnMeta] = {}
 
     for column, column_meta in table_meta.columns.items():
@@ -577,18 +823,25 @@ def _reconcile_columns(
         if column_meta.values:
             actual = _actual_values(db_inspector, table, column)
             if actual is not None:
+                values = {}
+                numeric = _is_numeric_column(db_inspector, table, column)
+                for code, meaning in column_meta.values.items():
+                    real = _data_value_for(code, actual, numeric)
+                    if real is not None and real != code and real not in column_meta.values:
+                        notes.append(f"{table}.{column}: {code!r} is written {real!r} in the data - used that")
+                        code = real
+                    values[code] = meaning
+                column_meta = column_meta.model_copy(update={"values": values})
                 missing = [code for code in column_meta.values if code not in actual]
                 if missing:
-                    warnings.append(
-                        f"{table}.{column}: value(s) not present in the data - "
-                        f"ignored: {', '.join(repr(c) for c in missing)}"
+                    notes.append(
+                        f"{table}.{column}: not in the data yet: {', '.join(repr(c) for c in missing)}"
                     )
                     column_meta = column_meta.model_copy(
                         update={
                             "values": {
-                                code: meaning
+                                code: meaning.model_copy(update={"in_data": code in actual})
                                 for code, meaning in column_meta.values.items()
-                                if code in actual
                             }
                         }
                     )
@@ -621,7 +874,8 @@ def _warn_on_ambiguous_labels(
                 claims.setdefault(normalized, []).append(code)
 
     for phrase, codes in claims.items():
-        if len(codes) > 1:
+        in_data = [c for c in codes if values[c].in_data]
+        if len(codes) > 1 and len(in_data) != 1:  # the one in the data wins, as resolve_label does
             warnings.append(
                 f"{table}.{column}: {phrase!r} is claimed by "
                 f"{', '.join(repr(c) for c in codes)} - too ambiguous to resolve, "
@@ -742,6 +996,7 @@ def reconcile(
         (reconciled metadata, human-readable warnings)
     """
     warnings: List[str] = []
+    notes: List[str] = list(metadata.notes)
 
     if metadata.version != SUPPORTED_VERSION:
         warnings.append(
@@ -763,7 +1018,7 @@ def reconcile(
         kept_tables[table] = table_meta.model_copy(
             update={
                 "columns": _reconcile_columns(
-                    db_inspector, table, table_meta, columns_by_table[table], warnings
+                    db_inspector, table, table_meta, columns_by_table[table], warnings, notes
                 )
             }
         )
@@ -778,6 +1033,7 @@ def reconcile(
             "tables": kept_tables,
             "relationships": relationships,
             "examples": examples,
+            "notes": notes,
         }
     )
 
@@ -824,7 +1080,7 @@ def resolve_metadata(
 
     if path is not None:
         try:
-            metadata = load(path)
+            metadata = load(path, warnings)
             logger.info(f"Loaded metadata from {path}")
         except MetadataError as e:
             warnings.append(str(e))
@@ -885,6 +1141,88 @@ def _coerce_examples(raw: Any, warnings: List[str]) -> List["ExampleQuery"]:
     return result
 
 
+def _without_invented_values(
+    table_meta: TableMeta, table: str, prose_text: str, db_inspector: DatabaseInspector, warnings: List[str],
+    documented: Optional[TableMeta] = None,
+) -> TableMeta:
+    """Leave out value codes the model made up: neither the data nor the prose has them.
+
+    A code naming a real or already documented one (``p`` for ``P``) is first written as that one, so
+    it doesn't become a second code beside it. Reconciliation keeps a documented code the data doesn't
+    hold yet, so this is the only place that can still tell a person's code from a model's.
+    """
+    columns = {}
+    for name, column in table_meta.columns.items():
+        actual = _actual_values(db_inspector, table, name) if column.values else None
+        known = set(actual or ()) | set(documented.columns[name].values if documented and name in documented.columns else ())
+        if column.values and known:
+            numeric = _is_numeric_column(db_inspector, table, name)
+            values: Dict[str, ColumnValue] = {}
+            for code, meaning in column.values.items():
+                real = _data_value_for(code, known, numeric)
+                values.setdefault(real if real is not None and (real == code or real not in column.values) else code, meaning)
+            column = column.model_copy(update={"values": values})
+        if actual is not None:
+            invented = [c for c in column.values
+                        if _data_value_for(c, known, _is_numeric_column(db_inspector, table, name)) is None
+                        and not re.search(rf"(?<!\w){re.escape(c)}(?!\w)", prose_text)]
+            if invented:
+                warnings.append(f"{table}.{name}: the model made up the value(s) "
+                                f"{', '.join(repr(c) for c in invented)} - ignored")
+                column = column.model_copy(update={"values": {c: m for c, m in column.values.items() if c not in invented}})
+        columns[name] = column
+    return table_meta.model_copy(update={"columns": columns})
+
+
+def _keep_authored(new: TableMeta, old: TableMeta) -> TableMeta:
+    """``new`` plus everything ``old`` says that ``new`` doesn't: a synonym, unit or value typed by hand
+    or taught from an answer is not in the prose, and regenerating from it must not lose it."""
+
+    def phrases(ours: List[str], theirs: List[str]) -> List[str]:
+        said = {p.strip().lower() for p in ours}
+        return ours + [p for p in theirs if p.strip().lower() not in said]
+
+    def chosen(column: ColumnMeta, field: str) -> bool:
+        """Whether the model set this field itself (an explicit false or 0 counts; blank text doesn't)."""
+        value = getattr(column, field)
+        return field in column.model_fields_set and not (isinstance(value, str) and not value.strip())
+
+    columns = dict(new.columns)
+    for name, was in old.columns.items():
+        now = columns.get(name) or ColumnMeta()
+        values = dict(now.values)
+        for code, meaning in was.values.items():
+            ours = values.get(code)
+            if ours is None:
+                values[code] = meaning
+                continue
+            label = meaning.label if ours.label == code and meaning.label != code else ours.label  # code-only label: typed one stays
+            values[code] = ours.model_copy(update={"label": label, "synonyms": phrases(ours.synonyms, meaning.synonyms)})
+        columns[name] = now.model_copy(update={
+            "synonyms": phrases(now.synonyms, was.synonyms), "values": values,
+            **{f: getattr(was, f) for f in ("description", "semantic_type", "unit", "pii", "default_time_column")
+               if not chosen(now, f)}})
+    # At most one time column per table: the model's own choice wins.
+    flagged = [n for n, c in columns.items() if c.default_time_column]
+    keep = next((n for n in flagged if n in new.columns and new.columns[n].default_time_column), flagged[0] if flagged else None)
+    for n in flagged:
+        if n != keep:
+            columns[n] = columns[n].model_copy(update={"default_time_column": False})
+    return new.model_copy(update={
+        "columns": columns, "synonyms": phrases(new.synonyms, old.synonyms), "tags": phrases(new.tags, old.tags),
+        "description": new.description or old.description, "grain": new.grain or old.grain})
+
+
+def _keep_typed_database(new: DatabaseMeta, old: DatabaseMeta) -> DatabaseMeta:
+    """``new`` plus the glossary terms it doesn't mention, and the rules and conventions it leaves out."""
+    said = {t.term.strip().lower() for t in new.glossary}
+    return new.model_copy(update={
+        "description": new.description or old.description,
+        "glossary": new.glossary + [t for t in old.glossary if t.term.strip().lower() not in said],
+        "rules": new.rules or old.rules,
+        "conventions": new.conventions or old.conventions})
+
+
 def regenerate_structured(
     prose: Prose,
     llm: Any,
@@ -899,7 +1237,8 @@ def regenerate_structured(
     regenerated: its block is copied verbatim from ``existing``, which is what
     lets a legacy hand-authored file survive a Save untouched.
 
-    The result is deliberately **RAW** - not reconciled. ``reconcile()`` remains
+    The result is deliberately **RAW** - not reconciled, except that a value code found in neither the data
+    nor the prose is left out. ``reconcile()`` remains
     the single gate that enforces the additive-never-authoritative guarantee, so
     the LLM here only ever *proposes*; nothing it returns is trusted until it has
     been checked against the live schema.
@@ -926,7 +1265,7 @@ def regenerate_structured(
             return llm.parse_prose_to_metadata(section, text, hint, table=table)
         except Exception as e:
             label = f"table '{table}'" if table else section
-            warnings.append(f"{label} prose: the model call failed ({e}) - left empty")
+            warnings.append(f"{label} prose: the model call failed ({e}) - kept as it was")
             return {}
 
     # Database-wide context.
@@ -934,14 +1273,14 @@ def regenerate_structured(
         hint = context.schema_hint_for_db(db_inspector)
         raw = parse("database", prose.database, hint)
         if not raw:
-            warnings.append("database prose: the model returned nothing usable - left empty")
-            database = DatabaseMeta()
+            warnings.append("database prose: the model returned nothing usable - kept as it was")
+            database = existing.database
         else:
             try:
-                database = DatabaseMeta.model_validate(raw)
+                database = _keep_typed_database(DatabaseMeta.model_validate(raw), existing.database)
             except Exception as e:
                 warnings.append(f"database prose: couldn't read the model output ({e})")
-                database = DatabaseMeta()
+                database = existing.database
     else:
         database = existing.database
 
@@ -951,14 +1290,16 @@ def regenerate_structured(
         hint = context.schema_hint_for_table(db_inspector, name)
         raw = parse("table", text, hint, table=name)
         if not raw:
-            warnings.append(f"table '{name}' prose: the model returned nothing usable - left empty")
-            tables[name] = TableMeta()
+            warnings.append(f"table '{name}' prose: the model returned nothing usable - kept as it was")
+            tables[name] = existing.table(name)
             continue
         try:
-            tables[name] = TableMeta.model_validate(raw)
+            parsed = _without_invented_values(TableMeta.model_validate(raw), name, text, db_inspector, warnings,
+                                              existing.table(name))
+            tables[name] = _keep_authored(parsed, existing.table(name))
         except Exception as e:
             warnings.append(f"table '{name}' prose: couldn't read the model output ({e})")
-            tables[name] = TableMeta()
+            tables[name] = existing.table(name)
     # Preserve structured blocks for tables the prose doesn't mention.
     for name, table_meta in existing.tables.items():
         if name not in prose.tables:
@@ -966,15 +1307,30 @@ def regenerate_structured(
 
     if prose.relationships:
         hint = context.schema_hint_for_db(db_inspector)
-        relationships = _coerce_relationships(
-            parse("relationships", prose.relationships, hint), warnings
-        )
+        reply = parse("relationships", prose.relationships, hint)
+        if reply:
+            relationships = _coerce_relationships(reply, warnings)
+            typed = {r.key: r for r in existing.relationships}
+            relationships = [  # what the reply leaves out of an edge it names stays as typed
+                r.model_copy(update={f: getattr(typed[r.key], f) for f in ("note", "cardinality")
+                                     if not getattr(r, f) and r.key in typed}) for r in relationships]
+            relationships += [r for r in existing.relationships if r.key not in {n.key for n in relationships}]
+        else:
+            warnings.append("relationships prose: the model returned nothing usable - kept as it was")
+            relationships = existing.relationships
     else:
         relationships = existing.relationships
 
     if prose.examples:
         hint = context.schema_hint_for_db(db_inspector)
-        examples = _coerce_examples(parse("examples", prose.examples, hint), warnings)
+        reply = parse("examples", prose.examples, hint)
+        if reply:
+            examples = _coerce_examples(reply, warnings)
+            said = {e.question.strip().lower() for e in examples}
+            examples += [e for e in existing.examples if e.question.strip().lower() not in said]
+        else:
+            warnings.append("examples prose: the model returned nothing usable - kept as it was")
+            examples = existing.examples
     else:
         examples = existing.examples
 
@@ -1056,27 +1412,35 @@ def write_document(
     if path.is_file():
         try:
             loaded = yaml_rt.load(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, CommentedMap):
-                doc = loaded
         except Exception as e:
-            logger.warning(f"Metadata: couldn't round-trip {path.name}, rewriting: {e}")
+            # Starting over would lose the rest of the file.
+            raise MetadataError(f"could not read {path.name}, so nothing was written: {e}")
+        if isinstance(loaded, CommentedMap):
+            doc = loaded
+        elif loaded is not None:
+            raise MetadataError(f"{path.name}: expected a YAML mapping at the top level - nothing was written")
 
     if doc is None:
         doc = CommentedMap()
         doc.yaml_set_start_comment(
             f"Metadata for {source_name}\n"
             "PROSE IS CANONICAL. Edit the `prose:` blocks below; the structured\n"
-            "blocks are generated from prose and reconciled against the real schema,\n"
-            "so they are overwritten on Save - don't hand-edit them.\n"
+            "blocks are generated from prose and reconciled against the real schema.\n"
+            "Save adds to them and keeps the synonyms, units and values typed by hand.\n"
         )
+
+    written: Dict[str, Any] = {}  # what this call means to put in the file, by section
 
     doc["version"] = SUPPORTED_VERSION
     doc["prose"] = _prose_to_yaml(prose)
-    doc["_generated"] = _generated_stamp(prose, model)
+    doc["_generated"] = _quoted(_generated_stamp(prose, model))
+    written["version"], written["prose"], written["_generated"] = (_plain(doc[k]) for k in ("version", "prose", "_generated"))
 
     dumped = structured.model_dump(by_alias=True, exclude_defaults=True)
     if prose.database:
-        doc["database"] = dumped.get("database", {})
+        doc["database"] = _quoted(dumped.get("database", {}))
+        written["database"] = _plain(doc["database"])
+    table_names: List[str] = []
     if prose.tables:
         table_blocks = doc.get("tables")
         if not isinstance(table_blocks, CommentedMap):
@@ -1085,15 +1449,82 @@ def write_document(
         dumped_tables = dumped.get("tables", {})
         for name in prose.tables:
             if name in dumped_tables:
-                table_blocks[name] = dumped_tables[name]
+                block = dumped_tables[name]
+                if isinstance(table_blocks.get(name), dict):
+                    block = _carry_unknown(table_blocks[name], block, TableMeta)
+                table_blocks[name] = _quoted(block)
+                table_names.append(name)
     if prose.relationships:
-        doc["relationships"] = dumped.get("relationships", [])
+        doc["relationships"] = _quoted(dumped.get("relationships", []))
+        written["relationships"] = _plain(doc["relationships"])
     if prose.examples:
-        doc["examples"] = dumped.get("examples", [])
+        doc["examples"] = _quoted(dumped.get("examples", []))
+        written["examples"] = _plain(doc["examples"])
 
     stream = io.StringIO()
     yaml_rt.dump(doc, stream)
-    path.write_text(stream.getvalue(), encoding="utf-8")
+    text = stream.getvalue()
+    _check_reads_back(path, text, written, {n: _plain(doc["tables"][n]) for n in table_names})
+    path.write_text(text, encoding="utf-8")
+
+
+def _plain(node: Any) -> Any:
+    """``node`` as plain dicts, lists and strings, whatever round-trip types it carries."""
+    if isinstance(node, dict):
+        return {_plain(k): _plain(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_plain(i) for i in node]
+    if isinstance(node, str):
+        return str(node)
+    return node
+
+
+def _quoted(node: Any) -> Any:
+    """``node`` with every string that PyYAML (YAML 1.1) would read as something else written in quotes.
+
+    ruamel writes YAML 1.2, where ``No``, ``on`` and ``12:30`` are plain text; the loader here is 1.1.
+    """
+    if isinstance(node, dict):
+        return {_quoted(k): _quoted(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_quoted(i) for i in node]
+    if isinstance(node, str) and not isinstance(node, ScalarString):
+        try:
+            same = yaml.safe_load(node) == node
+        except (yaml.YAMLError, ValueError):
+            same = False
+        return node if same else SingleQuotedScalarString(node)
+    return node
+
+
+def _carry_unknown(old: Any, new: Dict[str, Any], model: Any) -> Dict[str, Any]:
+    """``new`` plus the keys of ``old`` the metadata doesn't use, so a rewrite doesn't erase them."""
+    known = _known_keys(model)
+    out = dict(new)
+    for key, value in old.items():
+        if str(key) not in known:
+            out[str(key)] = _plain(value)
+    for key, sub_model in (("columns", ColumnMeta), ("values", ColumnValue)):
+        if isinstance(new.get(key), dict) and isinstance(old.get(key), dict):
+            out[key] = {
+                name: _carry_unknown(old[key][name], entry, sub_model)
+                if isinstance(old[key].get(name), dict) and isinstance(entry, dict) else entry
+                for name, entry in new[key].items()}
+    return out
+
+
+def _check_reads_back(path: Path, text: str, written: Dict[str, Any], tables: Dict[str, Any]) -> None:
+    """Refuse to write a file whose new parts the loader would read differently from what was meant."""
+    try:
+        back = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError) as e:
+        raise MetadataError(f"{path.name}: what would be written can't be read back ({e}) - nothing was written")
+    for section, meant in written.items():
+        if back.get(section) != meant:
+            raise MetadataError(f"{path.name}: `{section}` would not read back the same - nothing was written")
+    for name, meant in tables.items():
+        if (back.get("tables") or {}).get(name) != meant:
+            raise MetadataError(f"{path.name}: table {name!r} would not read back the same - nothing was written")
 
 
 # --------------------------------------------------------------------------- #
@@ -1164,9 +1595,10 @@ def build_scaffold(
         "#",
         "# Everything here is optional and additive. It adds meaning on top of the",
         "# real schema and can never override it: types and keys always come from the",
-        "# database, and a `values:` entry only labels a code that already exists.",
-        "# Anything naming a table, column or value that isn't in the database is",
-        "# ignored with a warning at startup - run the `metadata` command to see them.",
+        "# database. A `values:` entry labels a code; one the data doesn't hold yet is",
+        "# kept and shown to the model as \"not in the data yet\".",
+        "# A table or column that isn't in the database is ignored with a warning at",
+        "# startup - run the `metadata` command to see them.",
         "#",
         "# Fill in what matters and delete the rest. Empty entries are ignored.",
         "",
@@ -1286,6 +1718,11 @@ def _codes_matching(values: Dict[str, ColumnValue], needle: str) -> List[str]:
     return matches
 
 
+def is_documented(metadata: Optional[Metadata], table: str, column: str, value: str) -> bool:
+    """Whether the metadata names this exact code, in the data yet or not."""
+    return metadata is not None and value in metadata.column(table, column).values
+
+
 def resolve_label(
     metadata: Optional[Metadata], table: str, column: str, value: str
 ) -> Optional[str]:
@@ -1319,6 +1756,8 @@ def resolve_label(
         return None
 
     matches = _codes_matching(values, value.strip().lower())
+    if len(matches) > 1:  # a code the data doesn't hold can't be what the question means
+        matches = [m for m in matches if values[m].in_data] or matches
     if len(matches) == 1:
         return matches[0]
     if matches:

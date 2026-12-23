@@ -23,7 +23,7 @@ split into two phases:
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import uvicorn
 from fastapi import FastAPI, File, UploadFile
@@ -365,15 +365,17 @@ class BrowserSession:
             return existing
         return self.source_path.with_name(f"{self.source_path.stem}.meta.yaml")
 
-    def _existing_structured(self) -> Metadata:
-        """Load the current structured blocks, for section preservation on Save."""
+    def _existing_structured(self) -> Tuple[Metadata, List[str]]:
+        """Load the current structured blocks, for section preservation on Save.
+
+        Returns what loaded and what was left out. A file that can't be read at all raises
+        MetadataError: saving over it would replace what was typed by hand with nothing.
+        """
         path = discover(self.source_path) if self.source_path else None
         if path is None:
-            return Metadata()
-        try:
-            return load(path)
-        except MetadataError:
-            return Metadata()
+            return Metadata(), []
+        problems: List[str] = []
+        return load(path, problems), problems
 
     def reload_metadata(self) -> List[str]:
         """Re-resolve metadata and rebuild the schema text after a write."""
@@ -393,14 +395,15 @@ class BrowserSession:
     def preview_metadata(self, prose: Prose) -> Dict[str, Any]:
         """Dry-run: regenerate structured blocks and reconcile, writing nothing."""
         with self.lock:
+            existing, problems = self._existing_structured()
             raw, gen_warnings = regenerate_structured(
-                prose, self.llm, self.inspector, existing=self._existing_structured()
+                prose, self.llm, self.inspector, existing=existing
             )
             reconciled, recon_warnings = reconcile(raw, self.inspector)
         return {
             "matched": _count_items(reconciled),
             "dropped": len(recon_warnings),
-            "warnings": gen_warnings + recon_warnings,
+            "warnings": problems + gen_warnings + recon_warnings,
             "prose": _prose_payload(prose),
         }
 
@@ -411,7 +414,7 @@ class BrowserSession:
         still written (with warnings), because prose is the canonical artifact.
         """
         with self.lock:
-            existing = self._existing_structured()
+            existing, problems = self._existing_structured()
             raw, gen_warnings = regenerate_structured(
                 prose, self.llm, self.inspector, existing=existing
             )
@@ -427,7 +430,7 @@ class BrowserSession:
             "path": str(dest),
             "matched": _count_items(reconciled),
             "dropped": len(recon_warnings),
-            "warnings": gen_warnings + recon_warnings,
+            "warnings": problems + gen_warnings + recon_warnings,
             "prose": _prose_payload(prose),
         }
 
@@ -818,8 +821,14 @@ def create_app(
             else:
                 prose = Prose()
 
-            raw = load(sidecar) if exists else Metadata()
+            problems: List[str] = []
+            try:
+                raw = load(sidecar, problems) if exists else Metadata()
+            except MetadataError as e:
+                raw = Metadata()
+                problems.append(str(e))
             reconciled, recon_warnings = reconcile(raw, inspector)
+            recon_warnings = problems + recon_warnings
 
             file_prose = load_prose(sidecar) if exists else Prose()
             stale = bool(

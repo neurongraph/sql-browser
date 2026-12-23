@@ -247,7 +247,8 @@ Discovery uses the workbook's own name (`book.xlsx` → `book.meta.yaml`), not t
 temporary database it's converted into.
 
 Metadata is additive only — it can never override the real schema, and anything
-naming a table, column or value that doesn't exist is dropped with a warning.
+naming a table or column that doesn't exist is dropped with a warning; a documented
+value the data doesn't hold yet is kept and shown to the model as "not in the data yet".
 Run `metadata` in the REPL to see what was loaded and what was ignored; it also
 re-reads the file, so you can refine it without restarting the session.
 

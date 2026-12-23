@@ -108,12 +108,7 @@ def test_dropped_entries_leave_no_trace_in_the_prompt(inspector):
                 "orders": {
                     "columns": {
                         "nonexistent": {"description": "invented column"},
-                        "status": {
-                            "values": {
-                                "P": {"label": "Pending"},
-                                "Z": {"label": "Invented code"},
-                            }
-                        },
+                        "status": {"values": {"P": {"label": "Pending"}}},
                     }
                 },
             },
@@ -126,11 +121,16 @@ def test_dropped_entries_leave_no_trace_in_the_prompt(inspector):
     assert "ghosts" not in text
     assert "invented table" not in text
     assert "invented column" not in text
-    assert "Invented code" not in text
-    assert "'Z'" not in text
     # The real parts survive.
     assert "'P'=Pending" in text
     assert inspector.metadata_warnings
+
+
+def test_a_documented_value_the_data_lacks_is_shown_as_such(inspector):
+    attach(inspector, {"tables": {"orders": {"columns": {"status": {"values": {
+        "P": {"label": "Pending"}, "Z": {"label": "Archived", "synonyms": ["shelved"]}}}}}}})
+
+    assert "not in the data yet: 'Z'=Archived [aka shelved])" in render_schema_context(inspector)
 
 
 def test_column_annotations_render(inspector):
@@ -366,3 +366,10 @@ def test_metadata_sheet_classifier_prompt_includes_title_and_sample():
     assert '"kind"' in prompt
 
 # Made with Bob
+
+
+def test_the_range_hint_stays_when_every_documented_value_is_absent(inspector):
+    attach(inspector, {"tables": {"orders": {"columns": {"total_cents": {"values": {"999": {"label": "ninety-nine"}}}}}}})
+    line = next(l for l in render_schema_context(inspector).splitlines() if "total_cents" in l)
+
+    assert "not in the data yet: '999'=ninety-nine" in line and "range: 700 to 2500" in line

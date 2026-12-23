@@ -122,7 +122,7 @@ ORDERS_STANZA = {
 
 
 def test_get_metadata_binds_the_raw_document_while_schema_is_reconciled(db_path, monkeypatch):
-    """The invariant: /api/metadata shows the raw code, /api/schema drops it."""
+    """/api/metadata reports a table the database lacks; /api/schema never shows it."""
     db_path.with_name("shop.meta.yaml").write_text(
         "version: 1\n"
         "tables:\n"
@@ -131,7 +131,8 @@ def test_get_metadata_binds_the_raw_document_while_schema_is_reconciled(db_path,
         "      status:\n"
         "        values:\n"
         "          P: {label: Pending}\n"
-        "          Z: {label: Invented}\n"
+        "  ghosts:\n"
+        "    description: Invented\n"
     )
     app = create_app(str(db_path), profile=True)
     client = TestClient(app)
@@ -139,14 +140,10 @@ def test_get_metadata_binds_the_raw_document_while_schema_is_reconciled(db_path,
     meta = client.get("/api/metadata").json()
     schema = client.get("/api/schema").json()
 
-    # RAW view knows the file carries a code the data doesn't have.
     assert meta["structured_present"] is True
     assert meta["reconcile"]["dropped"] >= 1
-    assert any("'Z'" in w for w in meta["reconcile"]["warnings"])
-    # Reconciled schema never surfaces the invented code.
-    orders = next(t for t in schema["tables"] if t["name"] == "orders")
-    status = next(c for c in orders["columns"] if c["name"] == "status")
-    assert "Z" not in json.dumps(status)
+    assert any("'ghosts'" in w for w in meta["reconcile"]["warnings"])
+    assert "ghosts" not in [t["name"] for t in schema["tables"]]
 
 
 def test_preview_writes_nothing(db_path, monkeypatch):
@@ -161,7 +158,7 @@ def test_preview_writes_nothing(db_path, monkeypatch):
     body = response.json()
 
     assert response.status_code == 200
-    assert body["dropped"] >= 1  # Z is dropped by reconcile
+    assert any("made up the value(s) 'Z'" in w for w in body["warnings"])
     assert not sidecar.exists()  # a dry run leaves no file
 
 
@@ -178,7 +175,7 @@ def test_save_writes_prose_and_reloads(db_path, monkeypatch):
 
     assert body["ok"] is True
     assert body["matched"] >= 1  # the valid P code survived reconcile
-    assert body["dropped"] >= 1  # the invented Z code was dropped
+    assert any("made up the value(s) 'Z'" in w for w in body["warnings"])
     assert sidecar.exists()
     on_disk = sidecar.read_text(encoding="utf-8")
     assert "prose:" in on_disk
@@ -245,3 +242,32 @@ def test_excel_workbook_offers_metadata_and_loads_only_data(tmp_path):
     assert client.get("/api/config").json()["metadata_suggestion"] is False
 
 # Made with Bob
+
+
+def test_get_metadata_survives_a_bad_entry(db_path, monkeypatch):
+    db_path.with_name("shop.meta.yaml").write_text(
+        "version: 1\ntables:\n  orders:\n    columns:\n      total_cents: {unit: cents, pii: maybe}\n")
+    client = TestClient(create_app(str(db_path), profile=True))
+
+    response = client.get("/api/metadata")
+
+    assert response.status_code == 200
+    assert any("pii" in w for w in response.json()["reconcile"]["warnings"])
+
+
+def test_save_keeps_hand_typed_detail_and_refuses_an_unloadable_file(db_path, monkeypatch):
+    monkeypatch.setattr(LLMQueryTranslator, "parse_prose_to_metadata",
+                        lambda self, section, text, hint, table=None: {"description": "orders"})
+    sidecar = db_path.with_name("shop.meta.yaml")
+    sidecar.write_text("version: 1\ntables:\n  orders:\n    columns:\n      total_cents: {unit: cents, pii: maybe}\n")
+    client = TestClient(create_app(str(db_path), profile=True))
+    body = {"prose": {"database": "", "tables": {"orders": "orders"}, "relationships": "", "examples": ""}}
+
+    saved = client.post("/api/metadata", json=body).json()
+    assert saved["ok"] is True and "unit: cents" in sidecar.read_text()
+    assert any("pii" in w for w in saved["warnings"])
+
+    before = "version: 1\ntables: [unclosed\n"
+    sidecar.write_text(before)
+    refused = client.post("/api/metadata", json=body).json()
+    assert "could not read" in refused["error"] and sidecar.read_text() == before
