@@ -88,6 +88,7 @@ Configuration lives in `.env` (copy `.env.example`); every key is optional:
 | `SQL_BROWSER_DATA_DIR` | `data` | Where uploads are stored (also `--data-dir`) |
 | `SQL_BROWSER_DEFAULT_MODEL` | `gemma4:31b-cloud` | Model used when none is given |
 | `SQL_BROWSER_MAX_UPLOAD_MB` | `256` | Upload size limit |
+| `SQL_BROWSER_LLM_PREFER_IPV4` | `false` | Try IPv4 first for the OpenAI-compatible endpoint, on a network whose IPv6 never answers |
 
 ## Example Queries
 

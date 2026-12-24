@@ -50,6 +50,10 @@ class Settings(BaseSettings):
         description="API key for the OpenAI-compatible endpoint; set via SQL_BROWSER_LLM_API_KEY, never on the command line",
     )
     llm_timeout_s: int = Field(default=120, gt=0, description="Per-request timeout for the OpenAI-compatible endpoint")
+    llm_prefer_ipv4: bool = Field(
+        default=False,
+        description="Try IPv4 addresses first for the OpenAI-compatible endpoint: for a network whose IPv6 never answers, where each new connection otherwise waits for it to time out (75 s on macOS)",
+    )
     max_upload_mb: int = Field(
         default=256,
         gt=0,

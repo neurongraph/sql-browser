@@ -1,6 +1,7 @@
 """LLM integration for natural language to SQL translation."""
 
 import json
+import socket
 import time
 from typing import Dict, List, Optional
 
@@ -14,6 +15,13 @@ logger = get_logger(__name__)
 _openai_client = None
 
 
+def _ipv4_first() -> None:
+    """Every name this process looks up gives its IPv4 addresses first, IPv6 after them. Done at the lookup, because
+    which HTTP library the openai client uses changes between its versions."""
+    look_up = socket.getaddrinfo
+    socket.getaddrinfo = lambda *a, **k: sorted(look_up(*a, **k), key=lambda found: found[0] != socket.AF_INET)
+
+
 def _openai():
     """The OpenAI-compatible client (lazy, one per process)."""
     global _openai_client
@@ -24,6 +32,8 @@ def _openai():
             raise RuntimeError(
                 "SQL_BROWSER_LLM_PROVIDER=openai needs SQL_BROWSER_LLM_BASE_URL and SQL_BROWSER_LLM_API_KEY"
             )
+        if settings.llm_prefer_ipv4:
+            _ipv4_first()
         _openai_client = openai.OpenAI(
             api_key=settings.llm_api_key, base_url=settings.llm_base_url, timeout=settings.llm_timeout_s
         )
