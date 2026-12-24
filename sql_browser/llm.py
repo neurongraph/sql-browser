@@ -349,7 +349,8 @@ IMPORTANT RULES:
 
 4. For ambiguous queries, make reasonable assumptions and note them in the explanation
 5. Use appropriate SQL clauses: SELECT, WHERE, JOIN, GROUP BY, ORDER BY, LIMIT as needed
-6. For "show me" or "list" queries, use SELECT with appropriate LIMIT (default 10)
+6. For "show me", "list" or "which" queries, return every matching row: no LIMIT unless the user asks for
+    a number of rows (a cap is added for you)
 7. For "count" or "how many" queries, use COUNT()
 8. For "top" or "highest" queries, use ORDER BY with LIMIT
 9. Always use proper SQL formatting and indentation

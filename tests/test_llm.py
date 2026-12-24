@@ -179,3 +179,9 @@ def test_the_duckdb_prompt_examples_run_in_duckdb():
     assert len(queries) == 3
     for sql in queries:
         con.execute(sql)
+
+
+def test_a_list_is_not_cut_to_ten_rows():
+    prompt = LLMQueryTranslator(dialect="duckdb")._build_system_prompt("schema")
+    assert "return every matching row" in prompt
+    assert "default 10" not in prompt
